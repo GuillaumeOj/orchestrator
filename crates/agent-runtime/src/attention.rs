@@ -1042,7 +1042,7 @@ impl<'a> Ctx<'a> {
     }
 
     fn activity(&self, a: &AgentRecord) -> String {
-        if a.tracker.state == AgentState::Idle {
+        if a.tracker.state == AgentState::Idle && a.tracker.background_tasks > 0 {
             return copy::background(a.tracker.background_tasks);
         }
         match &a.tracker.current_tool {
