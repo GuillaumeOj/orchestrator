@@ -500,6 +500,10 @@ pub mod copy {
             None => cut(reason, 60),
         }
     }
+    /// An idle agent whose background shells or subagents still run.
+    pub fn background(n: usize) -> String {
+        format!("running {n} background task{}", if n == 1 { "" } else { "s" })
+    }
     pub const TRUST: &str = "trust dialog in its pane";
     pub const PANE_PROMPT: &str = "a prompt in its pane";
     /// A permission the Overwatch may still settle (P4.4).
@@ -1029,7 +1033,18 @@ impl<'a> Ctx<'a> {
         Some(Found::new(Level::Running, Status::Working, "", t.turn_started_ms.or(a.spawned_at_ms)))
     }
 
+    /// Idle between turns, but its background work still runs and will start
+    /// the next turn itself: working, for everything outside the state machine.
+    fn background(&self, a: &AgentRecord, live: bool) -> Option<Found> {
+        let n = a.tracker.background_tasks;
+        (live && a.tracker.state == AgentState::Idle && n > 0)
+            .then(|| Found::new(Level::Running, Status::Working, copy::background(n), a.last_event_at_ms))
+    }
+
     fn activity(&self, a: &AgentRecord) -> String {
+        if a.tracker.state == AgentState::Idle && a.tracker.background_tasks > 0 {
+            return copy::background(a.tracker.background_tasks);
+        }
         match &a.tracker.current_tool {
             Some(tool) => copy::tool(tool, a.tracker.tool_brief.as_deref()),
             None if a.tracker.state == AgentState::Starting => copy::STARTING.into(),
@@ -1229,6 +1244,7 @@ impl<'a> Ctx<'a> {
                 .or_else(|| self.limit(a))
                 .or_else(|| self.queued(a, live))
                 .or_else(|| self.running(a, live))
+                .or_else(|| self.background(a, live))
                 .or_else(|| {
                     at_rest(s).then(|| self.on_agent(a).or_else(|| self.on_task(a)).or_else(|| self.done(a))).flatten()
                 })

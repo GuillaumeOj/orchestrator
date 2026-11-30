@@ -571,6 +571,56 @@ fn rule_7_review_plan_message_lead() {
 }
 
 #[test]
+fn an_idle_agent_with_background_work_is_working() {
+    let mut f = Fx::default();
+    f.agent("a", AgentState::Idle).tracker.background_tasks = 2;
+    let r = f.rec("a");
+    assert_eq!(shape(&r), (Level::Running, Status::Working, None, None, "running 2 background tasks".into()));
+    assert_eq!(r.activity.as_deref(), Some("running 2 background tasks"));
+    assert_eq!(r.since_ms, NOW - 5 * MIN);
+    f.agents.get_mut("a").unwrap().tracker.background_tasks = 1;
+    assert_eq!(f.rec("a").reason, "running 1 background task");
+    assert_eq!(f.rec("a").activity.as_deref(), Some("running 1 background task"));
+    // Nothing runs: idle as before.
+    f.agents.get_mut("a").unwrap().tracker.background_tasks = 0;
+    let r = f.rec("a");
+    assert_eq!((r.level, r.status, r.activity), (Level::Idle, Status::Idle, None));
+}
+
+#[test]
+fn a_stale_background_count_is_not_working_when_not_live() {
+    let mut f = Fx::default();
+    f.agent("s", AgentState::Suspended).tracker.background_tasks = 2;
+    assert_eq!((f.rec("s").level, f.rec("s").status), (Level::Idle, Status::Suspended));
+    f.agent("i", AgentState::Idle).tracker.background_tasks = 2;
+    f.live.remove("i");
+    assert_eq!((f.rec("i").level, f.rec("i").status), (Level::Idle, Status::Idle));
+}
+
+#[test]
+fn earlier_rules_win_over_background_work() {
+    let mut f = Fx::default();
+    f.agent("e", AgentState::Idle).tracker.background_tasks = 1;
+    f.item("e", "startup", json!({"failed": "resumed", "exit_status": 1}), 1);
+    assert_eq!(f.rec("e").level, Level::Error);
+    f.agent("n", AgentState::Idle).tracker.background_tasks = 1;
+    f.item("n", "permission", json!({"tool": "Bash", "input": "ls"}), 2);
+    assert_eq!(f.rec("n").level, Level::NeedsYou);
+}
+
+#[test]
+fn background_work_wins_over_waiting_on_an_agent() {
+    let mut f = Fx::default();
+    f.lead(AgentState::Idle);
+    f.member("back-1", "back", AgentState::Idle, Some(4)).tracker.background_tasks = 1;
+    f.task(4, "back", TaskStatus::InProgress, &[]);
+    f.message(("back", Some("back-1")), "lead", "message", 3);
+    let r = f.rec("back-1");
+    assert_eq!(shape(&r), (Level::Running, Status::Working, None, None, "running 1 background task".into()));
+    assert!(r.waiting_on.is_none());
+}
+
+#[test]
 fn rule_7_order_review_before_plan_before_message() {
     let mut f = Fx::default();
     f.lead(AgentState::Idle);
