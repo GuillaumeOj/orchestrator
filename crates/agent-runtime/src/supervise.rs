@@ -360,4 +360,18 @@ mod tests {
         assert!(m(Level::Waiting).stuck(now).is_none());
         assert!(MemberStatus { status: Status::Paused, ..m(Level::Queued) }.stuck(now).is_none(), "paused by the user");
     }
+
+    /// An idle member whose background work runs is Working, never stuck.
+    #[test]
+    fn a_member_with_background_work_is_working_not_stuck() {
+        let m = MemberStatus {
+            status: Status::Working,
+            reason: "running 2 background tasks".into(),
+            since_ms: 0,
+            ..m(Level::Running)
+        };
+        let now = 3 * 60_000;
+        assert_eq!(m.line(now), "- f-back-1 (`back`): Working · running 2 background tasks · 3 min · T-2");
+        assert!(m.stuck(60 * 60_000).is_none());
+    }
 }
