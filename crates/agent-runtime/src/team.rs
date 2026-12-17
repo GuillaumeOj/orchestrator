@@ -29,7 +29,7 @@ use orch_team::{FeatureCtx, RoleDef, RunState, TaskStatus, Team, rules};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::rebase::SpecSync;
+use crate::rebase::BaseSync;
 use crate::role::Role;
 use crate::runtime::Runtime;
 use crate::state::AgentState;
@@ -531,11 +531,15 @@ impl Runtime {
         let start = (feature.pr_link.is_none()
             && !orch_git::worktree::branch_exists(&project.path, &feature.integration_branch()))
         .then(|| self.launch_start(&project.path, &feature.base));
-        let row = self.create_worktree_from(
+        // Cut first (`--no-track`), then used as it is: a crash before the
+        // worktree exists leaves the branch where it should start.
+        if let Some(s) = &start {
+            orch_git::worktree::create_branch(&project.path, &feature.integration_branch(), &s.point)?;
+        }
+        let row = self.create_worktree(
             &project.path,
             &WorktreeKindSpec::Integration { feature: feature.slug.clone(), branch: feature.branch.clone() },
             Some(&feature.base),
-            start.as_ref().map(|s| s.point.as_str()),
         )?;
         let mut feature = feature;
         feature.integration_worktree = Some(row.path.clone());
@@ -614,17 +618,16 @@ impl Runtime {
     /// the fetch failed; the local `<base>` when there is no such ref. No
     /// `origin` remote: no fetch.
     fn launch_start(&self, repo: &std::path::Path, base: &str) -> LaunchStart {
-        let fetch_error = orch_git::worktree::has_origin(repo)
-            .then(|| {
-                let _watch = self.pr_watch.lock().unwrap_or_else(|e| e.into_inner());
-                orch_git::gh::fetch_branches(repo, &[&orch_git::gh::branch_refspec(base)], crate::pr::FETCH_DEADLINE)
-                    .err()
-                    .map(|e| format!("{e:#}"))
-            })
-            .flatten();
-        let point =
-            if orch_git::worktree::remote_branch_exists(repo, base) { format!("origin/{base}") } else { base.into() };
-        let sha = orch_git::gh::rev_sha(repo, &point).unwrap_or_default();
+        let fetch_error = if orch_git::worktree::has_origin(repo) {
+            self.fetch_origin(repo, base).err().map(|e| format!("{e:#}"))
+        } else {
+            None
+        };
+        let remote = format!("origin/{base}");
+        let (point, sha) = match orch_git::gh::rev_sha(repo, &remote) {
+            Some(sha) => (remote, sha),
+            None => (base.to_string(), orch_git::gh::rev_sha(repo, base).unwrap_or_default()),
+        };
         LaunchStart { point, sha, fetch_error }
     }
 
@@ -2352,17 +2355,24 @@ impl Runtime {
             // once, the run stays `spec_gate` until the sync is done. A linked
             // feature (its branch is the PR head) or a repository with no
             // `origin` has nothing to bring in.
-            let syncs = self
-                .run_ctx(run_id)
-                .is_ok_and(|cx| cx.feature.pr_link.is_none() && orch_git::worktree::has_origin(&cx.project.path));
-            match self.me.upgrade().filter(|_| syncs) {
-                Some(me) => {
-                    // Marked before the thread: the startup reconcile leaves it to the thread.
-                    self.base_syncing.lock().unwrap_or_else(|e| e.into_inner()).insert(run_id.to_string());
-                    let (run, agent) = (run_id.to_string(), agent.map(str::to_string));
-                    std::thread::spawn(move || me.spec_approved(&run, agent.as_deref(), SpecSync::Run));
-                }
-                None => self.spec_approved(run_id, agent, SpecSync::Skip),
+            let cx = match self.run_ctx(run_id) {
+                Ok(cx) => cx,
+                Err(e) => return self.event("-", "team_error", json!({"run": run_id, "error": e.to_string()})),
+            };
+            let me = self.me.upgrade();
+            if let Some(me) =
+                me.filter(|_| cx.feature.pr_link.is_none() && orch_git::worktree::has_origin(&cx.project.path))
+            {
+                // Marked before the thread: the startup reconcile leaves it to the thread.
+                self.base_syncing.lock().unwrap_or_else(|e| e.into_inner()).insert(run_id.to_string());
+                let agent = agent.map(str::to_string);
+                std::thread::spawn(move || {
+                    let sync = me.base_sync(&cx);
+                    me.base_syncing.lock().unwrap_or_else(|e| e.into_inner()).remove(&cx.run.id);
+                    me.spec_approved(&cx, agent.as_deref(), sync);
+                });
+            } else {
+                self.spec_approved(&cx, agent, BaseSync::UpToDate);
             }
             return;
         }
@@ -2453,11 +2463,23 @@ pub(crate) mod tests {
     /// Waits (at most 20 s) for `run` to leave `spec_gate` after an approval:
     /// with an `origin`, the base sync runs on a thread first (spec §3.2.8).
     pub(crate) fn wait_planned(rt: &Runtime, run: &str) {
+        wait("the approval to move the run on", || {
+            rt.db.run(run).unwrap().map(|r| effective(&r)) != Some(RunState::SpecGate)
+        });
+    }
+
+    /// Polls `f` every 20 ms, failing after 20 s.
+    pub(crate) fn wait(what: &str, f: impl Fn() -> bool) {
         let t = std::time::Instant::now();
-        while rt.db.run(run).unwrap().map(|r| effective(&r)) == Some(RunState::SpecGate) {
-            assert!(t.elapsed() < std::time::Duration::from_secs(20), "the approval never moved {run} on");
+        while !f() {
+            assert!(t.elapsed() < std::time::Duration::from_secs(20), "timed out waiting for {what}");
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+    }
+
+    /// The first pending gate.
+    pub(crate) fn pending_gate(rt: &Runtime) -> Option<orch_store::InboxItem> {
+        rt.store.read(|s| s.inbox.iter().find(|i| i.pending() && i.kind == "gate").cloned())
     }
 
     /// §3.6 (F9): a panic in one step of a run is a `tick_panic` event, and

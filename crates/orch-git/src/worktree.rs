@@ -178,20 +178,6 @@ pub fn ensure(
     base: Option<&str>,
     agent_id: Option<&str>,
 ) -> Result<WorktreeRow> {
-    ensure_from(store, repo, kind, base, None, agent_id)
-}
-
-/// [`ensure`], a new branch cut from `start` (any rev, e.g. `origin/main`,
-/// not tracked) instead of `base`; the row's `base` stays `base`. An
-/// existing branch or worktree is used as it is.
-pub fn ensure_from(
-    store: &dyn WorktreeLedger,
-    repo: &Path,
-    kind: &WorktreeKindSpec,
-    base: Option<&str>,
-    start: Option<&str>,
-    agent_id: Option<&str>,
-) -> Result<WorktreeRow> {
     let given = real(repo);
     let base = match base {
         Some(b) => b.to_string(),
@@ -220,15 +206,21 @@ pub fn ensure_from(
         created_at_ms: orch_protocol::now_ms(),
     };
     store.put_row(row.clone())?;
-    complete_from(store, &row, start)
+    complete(store, &row)
+}
+
+/// Creates `branch` at `start` (any rev, e.g. `origin/main`), not tracking
+/// it: [`ensure`] then uses it as it is, whatever its row's base.
+pub fn create_branch(repo: &Path, branch: &str, start: &str) -> Result<()> {
+    if !valid_branch(branch) || start.starts_with('-') {
+        bail!("invalid branch {branch:?} or start point {start:?}");
+    }
+    git(repo, &["branch", "--no-track", branch, start])?;
+    Ok(())
 }
 
 /// Steps 2–4 for a row in `creating` (also used by the reconciler).
 pub fn complete(store: &dyn WorktreeLedger, row: &WorktreeRow) -> Result<WorktreeRow> {
-    complete_from(store, row, None)
-}
-
-fn complete_from(store: &dyn WorktreeLedger, row: &WorktreeRow, start: Option<&str>) -> Result<WorktreeRow> {
     let repo = &row.repo;
     // Relative links survive a joint move of the repo and its sibling folder.
     git(repo, &["config", "worktree.useRelativePaths", "true"])?;
@@ -245,12 +237,6 @@ fn complete_from(store: &dyn WorktreeLedger, row: &WorktreeRow, start: Option<&s
             // Someone else's branch (a PR head): cut from its remote, never
             // from the base, also when the reconciler finishes the row.
             git(repo, &["worktree", "add", "-q", "--track", "-b", &row.branch, &p, &remote])?;
-        } else if let Some(start) = start {
-            if start.starts_with('-') {
-                bail!("invalid start point {start:?}");
-            }
-            // Never tracking the start point: the branch is pushed under its own name.
-            git(repo, &["worktree", "add", "-q", "--no-track", "-b", &row.branch, &p, start])?;
         } else {
             git(repo, &["worktree", "add", "-q", "-b", &row.branch, &p, &row.base])?;
         }
@@ -425,7 +411,7 @@ mod tests {
     }
 
     #[test]
-    fn a_start_point_is_not_tracked_and_the_row_keeps_the_base() {
+    fn a_branch_from_a_start_point_is_not_tracked_and_the_row_keeps_the_base() {
         let (_d, repo) = scratch_repo();
         let store = MemLedger::default();
         assert!(!has_origin(&repo));
@@ -436,14 +422,14 @@ mod tests {
         git(&repo, &["update-ref", "refs/remotes/origin/main", &ahead]).unwrap();
         git(&repo, &["reset", "-q", "--hard", &main]).unwrap();
         let kind = WorktreeKindSpec::Integration { feature: "f".into(), branch: None };
-        let row = ensure_from(&store, &repo, &kind, Some("main"), Some("origin/main"), None).unwrap();
+        create_branch(&repo, "orch/f/integration", "origin/main").unwrap();
+        let row = ensure(&store, &repo, &kind, Some("main"), None).unwrap();
         assert_eq!(row.base, "main", "the row keeps the branch name");
         assert_eq!(git(&row.path, &["rev-parse", "HEAD"]).unwrap().trim(), ahead);
         let up = git(&repo, &["config", "--get", "branch.orch/f/integration.merge"]);
         assert!(up.as_ref().map_or(true, |s| s.trim().is_empty()), "not tracking: {up:?}");
-        // An existing branch is never moved by a start point.
-        let again = ensure_from(&store, &repo, &kind, Some("main"), Some("main"), None).unwrap();
-        assert_eq!(git(&again.path, &["rev-parse", "HEAD"]).unwrap().trim(), ahead);
+        assert!(create_branch(&repo, "orch/f/integration", "main").is_err(), "an existing branch is never moved");
+        assert!(create_branch(&repo, "x", "--orphan").is_err());
     }
 
     #[test]

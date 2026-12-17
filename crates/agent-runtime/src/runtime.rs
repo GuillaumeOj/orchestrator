@@ -925,20 +925,9 @@ impl Runtime {
         kind: &orch_protocol::WorktreeKindSpec,
         base: Option<&str>,
     ) -> Result<crate::store::WorktreeRow> {
-        self.create_worktree_from(repo, kind, base, None)
-    }
-
-    /// [`Runtime::create_worktree`], a new branch cut from `start` (not tracked).
-    pub(crate) fn create_worktree_from(
-        &self,
-        repo: &Path,
-        kind: &orch_protocol::WorktreeKindSpec,
-        base: Option<&str>,
-        start: Option<&str>,
-    ) -> Result<crate::store::WorktreeRow> {
         preflight::check_git()?;
         let repo = worktree::toplevel(repo).with_context(|| format!("{} is not a git repository", repo.display()))?;
-        worktree::ensure_from(&self.store, &repo, kind, base, start, None)
+        worktree::ensure(&self.store, &repo, kind, base, None)
     }
 
     pub fn start(&self, spec: &AgentSpec) -> Result<AgentRecord> {

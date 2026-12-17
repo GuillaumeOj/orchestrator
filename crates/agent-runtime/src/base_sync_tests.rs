@@ -2,7 +2,7 @@
 //! (§3.1), the base sync at spec approval (§3.2) and `rebase_base` from the
 //! spec step on (§3.3), with a local bare repo as `origin`.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,10 +12,11 @@ use orch_store::{InboxStatus, TeamRun};
 use orch_team::RunState;
 use serde_json::{Value, json};
 
+use crate::pr_link::tests::rev;
 use crate::runtime::Runtime;
 use crate::state::AgentState;
 use crate::team::LaunchSpec;
-use crate::team::tests::{call, ok, queued, setup, wait_planned, write_commit};
+use crate::team::tests::{call, ok, pending_gate, queued, setup, wait_planned, write_commit};
 
 const LEAD: &str = "fx-lead-1";
 const SPEC: &str = ".orchestrator/features/fx/spec.md";
@@ -72,7 +73,7 @@ impl Fx {
     }
 
     fn approve(&self, run: &TeamRun) {
-        let gate = self.rt.store.read(|s| s.inbox.iter().find(|i| i.pending() && i.kind == "gate").cloned().unwrap());
+        let gate = pending_gate(&self.rt).unwrap();
         self.rt.decide(gate.id, InboxDecision::Approve, None, None).unwrap();
         wait_planned(&self.rt, &run.id);
     }
@@ -104,10 +105,6 @@ impl Fx {
     fn approval_text(&self) -> String {
         queued(&self.rt, LEAD).into_iter().find(|b| b.contains("approved: proceed")).expect("the lead was told")
     }
-}
-
-fn rev(dir: &Path, r: &str) -> String {
-    g(dir, &["rev-parse", r]).trim().to_string()
 }
 
 fn lead_wt(rt: &Runtime) -> PathBuf {
@@ -191,7 +188,7 @@ fn with_no_origin_the_launch_uses_the_local_base() {
     // Approved with no origin: straight to Planning, the usual words.
     write_commit(&rt, LEAD, SPEC, "# Fix X\n");
     ok(&rt, LEAD, "request_spec_approval", json!({"summary": "s"}));
-    let gate = rt.store.read(|s| s.inbox.iter().find(|i| i.pending() && i.kind == "gate").cloned().unwrap());
+    let gate = pending_gate(&rt).unwrap();
     rt.decide(gate.id, InboxDecision::Approve, None, None).unwrap();
     assert_eq!(rt.db.run(&run.id).unwrap().unwrap().status, RunState::Planning);
 }
@@ -337,7 +334,7 @@ fn a_failed_fetch_skips_the_sync() {
 fn an_approved_spec_gate_left_unadvanced_is_finished_at_startup() {
     let fx = fx();
     let run = fx.at_gate();
-    let gate = fx.rt.store.read(|s| s.inbox.iter().find(|i| i.pending() && i.kind == "gate").cloned().unwrap());
+    let gate = pending_gate(&fx.rt).unwrap();
     // Decided as the user's Approve records it, with no follow-up.
     let word = orch_store::tag(&InboxDecision::Approve);
     fx.rt
@@ -451,7 +448,7 @@ fn a_rebase_left_by_the_sync_is_aborted_at_startup() {
     g(&fx.repo, &["fetch", "-q", "origin"]);
     let r = orch_git::commit::rebase_worktree(&wt, "origin/main", None).unwrap();
     assert!(matches!(r, orch_git::commit::RebaseOutcome::Conflict { .. }), "{r:?}");
-    let gate = fx.rt.store.read(|s| s.inbox.iter().find(|i| i.pending() && i.kind == "gate").cloned().unwrap());
+    let gate = pending_gate(&fx.rt).unwrap();
     let word = orch_store::tag(&InboxDecision::Approve);
     fx.rt
         .store

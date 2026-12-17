@@ -32,19 +32,9 @@ fn base_rebase_allowed(state: RunState) -> bool {
     )
 }
 
-/// What runs between a spec approval and the move to Planning (spec §3.2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SpecSync {
-    /// No base sync: a linked feature, or no `origin` remote.
-    Skip,
-    /// The base sync runs.
-    Run,
-    /// The core restarted before it ran (the startup reconcile).
-    Missed,
-}
-
-/// What the base sync did: nothing to bring in, `n` new base commits
-/// rebased in, or why it was skipped (worded for the lead).
+/// What the base sync at spec approval did (spec §3.2): nothing to bring in
+/// (or no sync: a linked feature, no `origin`), `n` new base commits rebased
+/// in, or why it was skipped (worded for the lead).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BaseSync {
     UpToDate,
@@ -53,6 +43,15 @@ pub(crate) enum BaseSync {
 }
 
 impl Runtime {
+    /// `git fetch origin <branch>` in `dir`, with an explicit refspec so
+    /// `origin/<branch>` is updated even when the remote's fetch refspec
+    /// leaves the branch out; not beside the PR watcher's own fetch in the
+    /// same repo (ref locks).
+    pub(crate) fn fetch_origin(&self, dir: &std::path::Path, branch: &str) -> Result<()> {
+        let _watch = self.pr_watch.lock().unwrap_or_else(|e| e.into_inner());
+        gh::fetch_branches(dir, &[&gh::branch_refspec(branch)], FETCH_DEADLINE)
+    }
+
     /// The run's tasks a rebase would leave on the old history: anything
     /// but Done, or Ready/Backlog with no branch yet (`rebase_base` and the
     /// base sync).
@@ -69,39 +68,25 @@ impl Runtime {
             .collect())
     }
 
-    /// The spec was approved: the base sync (when `how` says so), then
-    /// Planning, then the lead is told, in that order (spec §3.2).
-    pub(crate) fn spec_approved(&self, run_id: &str, agent: Option<&str>, how: SpecSync) {
-        let cx = match self.run_ctx(run_id) {
-            Ok(cx) => cx,
-            Err(e) => return self.event("-", "team_error", json!({"run": run_id, "error": e.to_string()})),
-        };
-        let onto = format!("origin/{}", cx.feature.base);
-        let sync = match how {
-            SpecSync::Skip => BaseSync::UpToDate,
-            SpecSync::Run => {
-                let s = self.base_sync(&cx);
-                self.base_syncing.lock().unwrap_or_else(|e| e.into_inner()).remove(run_id);
-                s
-            }
-            SpecSync::Missed => BaseSync::Failed("the core restarted before it ran".into()),
-        };
+    /// The spec was approved and the base `sync` done: Planning, then the
+    /// lead is told what the sync did (spec §3.2).
+    pub(crate) fn spec_approved(&self, cx: &RunCtx, agent: Option<&str>, sync: BaseSync) {
+        let (run_id, base) = (cx.run.id.as_str(), &cx.feature.base);
         // The existing "Create the tasks…" sentence closes every variant.
-        const TASKS: &str = "the tasks with mcp__orch__create_task (each to one node, with depends_on); they start by \
-                             themselves.";
-        let text = match sync {
-            BaseSync::UpToDate => format!("ORCH: approved: proceed. The user approved the spec. Create {TASKS}"),
-            BaseSync::Rebased(n) => format!(
-                "ORCH: approved: proceed. The user approved the spec. The integration branch was rebased onto {onto} \
-                 ({n} new commits from {}). Create {TASKS}",
-                cx.feature.base
-            ),
+        let middle = match sync {
+            BaseSync::UpToDate => "Create".to_string(),
+            BaseSync::Rebased(n) => {
+                format!("The integration branch was rebased onto origin/{base} ({n} new commits from {base}). Create")
+            }
             BaseSync::Failed(why) => format!(
-                "ORCH: approved: proceed. The user approved the spec. The integration branch could not be brought up \
-                 to date with {onto} ({why}). Call mcp__orch__rebase_base (fix any conflict, then mcp__orch__commit) \
-                 before creating tasks. Then create {TASKS}"
+                "The integration branch could not be brought up to date with origin/{base} ({why}). Call \
+                 mcp__orch__rebase_base (fix any conflict, then mcp__orch__commit) before creating tasks. Then create"
             ),
         };
+        let text = format!(
+            "ORCH: approved: proceed. The user approved the spec. {middle} the tasks with mcp__orch__create_task (each \
+             to one node, with depends_on); they start by themselves."
+        );
         match self.advance_run(run_id, RunState::Planning, "spec approved") {
             Ok(_) => {
                 if let Some(a) = agent {
@@ -129,11 +114,7 @@ impl Runtime {
             self.run_event(&cx.run.id, Some(&lead.id), "git.base_sync_failed", detail);
             BaseSync::Failed(why)
         };
-        let fetched = {
-            let _watch = self.pr_watch.lock().unwrap_or_else(|e| e.into_inner());
-            gh::fetch_branches(wt, &[&gh::branch_refspec(base)], FETCH_DEADLINE)
-        };
-        if let Err(e) = fetched {
+        if let Err(e) = self.fetch_origin(wt, base) {
             let e = format!("{e:#}");
             return fail("fetch", json!({"error": e}), format!("fetching {onto} failed: {e}"));
         }
@@ -169,8 +150,7 @@ impl Runtime {
         };
         match r {
             Ok(RebaseOutcome::Rebased { from, to }) => {
-                let n = orch_git::cleanup::ahead_behind(wt, &onto, &from).0;
-                let moved = self.after_rebase(cx, &lead, &from, &to, &onto, true);
+                let (moved, n) = self.after_rebase(cx, &lead, &from, &to, &onto, true);
                 audit("ok", json!({"from": from, "to": to, "auto": true, "branches_moved": moved}));
                 BaseSync::Rebased(n)
             }
@@ -238,7 +218,8 @@ impl Runtime {
                 // The core may have stopped inside the sync's own rebase: the
                 // lead found the worktree clean at its gate, so a rebase left
                 // in progress is the core's, and the branch goes back as it was.
-                if let Some((cx, lead)) = self.run_ctx(&run.id).ok().and_then(|cx| self.lead_of(&cx).map(|l| (cx, l)))
+                let Ok(cx) = self.run_ctx(&run.id) else { continue };
+                if let Some(lead) = self.lead_of(&cx)
                     && commit::rebase_in_progress(&lead.worktree)
                 {
                     let r = commit::rebase_abort(&lead.worktree, self.agent_gitconfig(&lead.id).as_deref());
@@ -252,7 +233,8 @@ impl Runtime {
                         json!({"auto": true, "restart": true, "error": r.err().map(|e| format!("{e:#}"))}),
                     );
                 }
-                self.spec_approved(&run.id, g.agent_id.as_deref(), SpecSync::Missed);
+                let missed = BaseSync::Failed("the core restarted before it ran".into());
+                self.spec_approved(&cx, g.agent_id.as_deref(), missed);
             }
         }
     }
@@ -300,15 +282,7 @@ impl Runtime {
         if !busy.is_empty() {
             bail!("every task must be merged first; still open: {}", busy.join(", "));
         }
-        {
-            // Not beside the PR watcher's own fetch in the same repo (ref locks).
-            let _watch = self.pr_watch.lock().unwrap_or_else(|e| e.into_inner());
-            // An explicit refspec: `origin/<head>` is updated even when the
-            // remote's fetch refspec leaves the PR branch out.
-            let spec = gh::branch_refspec(&target);
-            gh::fetch_branches(&rec.worktree, &[&spec], FETCH_DEADLINE)
-                .map_err(|e| anyhow!("fetching origin/{target} failed: {e:#}"))?;
-        }
+        self.fetch_origin(&rec.worktree, &target).map_err(|e| anyhow!("fetching origin/{target} failed: {e:#}"))?;
         // Behind only (no team commit yet): git fast-forwards.
         let onto = format!("origin/{target}");
         let r = commit::rebase_worktree(&rec.worktree, &onto, gitconfig.as_deref());
@@ -368,7 +342,7 @@ impl Runtime {
             Err(e) => ("failed", json!({"error": format!("{e:#}")})),
         };
         let moved = match &r {
-            Ok(RebaseOutcome::Rebased { from, to }) => self.after_rebase(cx, rec, from, to, base, false),
+            Ok(RebaseOutcome::Rebased { from, to }) => self.after_rebase(cx, rec, from, to, base, false).0,
             _ => vec![],
         };
         if !moved.is_empty() {
@@ -409,7 +383,8 @@ impl Runtime {
     /// run whose work is all in `from` moves to `to` (its worktree clean),
     /// the others' owners are told to sync; `git.rebase` on the timeline; the
     /// open PR checked. Under the PR watcher's guard, so a check never
-    /// interleaves. `auto`: the core's base sync at spec approval. The moved branches.
+    /// interleaves. `auto`: the core's base sync at spec approval. The moved
+    /// branches, and the base commits brought in.
     fn after_rebase(
         &self,
         cx: &RunCtx,
@@ -418,7 +393,7 @@ impl Runtime {
         to: &str,
         onto: &str,
         auto: bool,
-    ) -> Vec<String> {
+    ) -> (Vec<String>, u32) {
         let guard = self.pr_watch.lock().unwrap_or_else(|e| e.into_inner());
         let prefix = format!("orch/{}/", cx.feature.slug);
         let integ = cx.feature.integration_branch();
@@ -476,7 +451,7 @@ impl Runtime {
                 }
             });
         }
-        moved
+        (moved, base_commits)
     }
 }
 
