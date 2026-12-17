@@ -192,6 +192,7 @@ fn integrating_with(issues: &[&str], mode: PrMode) -> Fx {
     ok(&rt, LEAD, "request_spec_approval", json!({"summary": "s"}));
     let spec = gates(&rt).pop().unwrap();
     rt.decide(spec.id, InboxDecision::Approve, None, None).unwrap();
+    crate::team::tests::wait_planned(&rt, &run.id);
     rt.set_run_state(&run.id, RunState::Integrating, "test").unwrap();
     Fx { _d: d, _rd: rd, rt, hub, run: run.id, project: p.id, other }
 }

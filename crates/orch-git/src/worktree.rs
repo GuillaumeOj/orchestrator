@@ -160,6 +160,11 @@ pub fn remote_branch_exists(repo: &Path, branch: &str) -> bool {
     git_ok(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/origin/{branch}")])
 }
 
+/// The repository has an `origin` remote.
+pub fn has_origin(repo: &Path) -> bool {
+    git_ok(repo, &["remote", "get-url", "origin"])
+}
+
 /// Creates (or finishes creating) a worktree. Each step is idempotent:
 /// 1. DB row `creating`; 2. `git worktree add` unless git already has it;
 /// 3. `git worktree lock` unless locked; 4. row `ready`.
@@ -202,6 +207,16 @@ pub fn ensure(
     };
     store.put_row(row.clone())?;
     complete(store, &row)
+}
+
+/// Creates `branch` at `start` (any rev, e.g. `origin/main`), not tracking
+/// it: [`ensure`] then uses it as it is, whatever its row's base.
+pub fn create_branch(repo: &Path, branch: &str, start: &str) -> Result<()> {
+    if !valid_branch(branch) || start.starts_with('-') {
+        bail!("invalid branch {branch:?} or start point {start:?}");
+    }
+    git(repo, &["branch", "--no-track", branch, start])?;
+    Ok(())
 }
 
 /// Steps 2–4 for a row in `creating` (also used by the reconciler).
@@ -393,6 +408,28 @@ mod tests {
         assert!(list(&repo).unwrap().iter().any(|w| real(&w.path) == p2 && w.locked));
         assert_eq!(others(&repo, &row.path), vec![p2]);
         assert_eq!(common_dir(&row.path).unwrap(), repo.join(".git"));
+    }
+
+    #[test]
+    fn a_branch_from_a_start_point_is_not_tracked_and_the_row_keeps_the_base() {
+        let (_d, repo) = scratch_repo();
+        let store = MemLedger::default();
+        assert!(!has_origin(&repo));
+        // `origin/main` one commit ahead of the local `main`.
+        let main = git(&repo, &["rev-parse", "main"]).unwrap().trim().to_string();
+        crate::fixtures::commit_file(&repo, "new.txt", "x", "ahead");
+        let ahead = git(&repo, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        git(&repo, &["update-ref", "refs/remotes/origin/main", &ahead]).unwrap();
+        git(&repo, &["reset", "-q", "--hard", &main]).unwrap();
+        let kind = WorktreeKindSpec::Integration { feature: "f".into(), branch: None };
+        create_branch(&repo, "orch/f/integration", "origin/main").unwrap();
+        let row = ensure(&store, &repo, &kind, Some("main"), None).unwrap();
+        assert_eq!(row.base, "main", "the row keeps the branch name");
+        assert_eq!(git(&row.path, &["rev-parse", "HEAD"]).unwrap().trim(), ahead);
+        let up = git(&repo, &["config", "--get", "branch.orch/f/integration.merge"]);
+        assert!(up.as_ref().map_or(true, |s| s.trim().is_empty()), "not tracking: {up:?}");
+        assert!(create_branch(&repo, "orch/f/integration", "main").is_err(), "an existing branch is never moved");
+        assert!(create_branch(&repo, "x", "--orphan").is_err());
     }
 
     #[test]

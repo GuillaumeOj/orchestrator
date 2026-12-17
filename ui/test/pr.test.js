@@ -155,12 +155,60 @@ describe('timeline', () => {
       'rebased the feature onto main (3 new commits from main) · moved 2 branches',
     );
   });
+  it('auto rebase (base sync)', () => {
+    expect(t('git.rebase', { base: 'main', base_commits: 124, branches_moved: [], auto: true })).toBe(
+      'brought main into the feature before the tasks (124 new commits)',
+    );
+    expect(t('git.rebase', { base: 'develop', base_commits: 1, branches_moved: ['a'], auto: true })).toBe(
+      'brought develop into the feature before the tasks (1 new commit) · moved 1 branch',
+    );
+    expect(t('git.rebase', { base: 'main', base_commits: 2, auto: false })).toBe(
+      'rebased the feature onto main (2 new commits from main)',
+    );
+  });
+  it('run.launched', () => {
+    const d = { team: 'dev-team', version: 3, feature: 'f' };
+    expect(t('run.launched', d)).toBe('launched dev-team v3 on f');
+    expect(t('run.launched', { ...d, start_point: 'origin/main', start_sha: 'ab12cd3456789' })).toBe(
+      'launched dev-team v3 on f from origin/main @ab12cd3',
+    );
+    expect(
+      t('run.launched', { ...d, start_point: 'origin/develop', start_sha: 'ab12cd3456', fetch_error: 'timed out' }),
+    ).toBe(
+      'launched dev-team v3 on f from origin/develop @ab12cd3 · could not fetch origin/develop, used the last fetched copy',
+    );
+    expect(t('run.launched', { ...d, start_point: 'main', start_sha: 'ab12cd3456', fetch_error: 'x' })).toBe(
+      'launched dev-team v3 on f from main @ab12cd3 · could not fetch origin/main, used the local main',
+    );
+  });
+  it('run.launched fetch error on a reused branch makes no claim about the start', () => {
+    expect(t('run.launched', { team: 'dev-team', version: 3, feature: 'f', fetch_error: 'x', base: 'develop' })).toBe(
+      'launched dev-team v3 on f · could not fetch origin/develop',
+    );
+  });
+  it('git.base_sync_failed', () => {
+    const f = (x) => t('git.base_sync_failed', { base: 'main', onto: 'origin/main', ...x });
+    expect(f({ reason: 'conflict', files: ['a', 'b'] })).toBe(
+      'could not bring main in before the tasks: conflicts in a, b; the lead rebases',
+    );
+    expect(f({ reason: 'conflict' })).toBe('could not bring main in before the tasks: conflicts; the lead rebases');
+    expect(f({ reason: 'fetch', error: 'git fetch: timed out' })).toBe(
+      'could not fetch origin/main before the tasks: git fetch: timed out',
+    );
+    expect(f({ reason: 'dirty' })).toBe('did not bring main in before the tasks: the integration worktree has changes');
+    expect(f({ reason: 'lead_busy' })).toBe('did not bring main in before the tasks: the lead was working');
+    expect(f({ reason: 'tasks_in_flight', tasks: ['T-1', 'T-2'] })).toBe(
+      'did not bring main in before the tasks: tasks in flight (T-1, T-2)',
+    );
+    expect(f({ reason: 'dirty', base: 'develop', onto: 'origin/develop' })).toContain('bring develop in');
+  });
   it('pr.* and git.rebase are Git', () => {
     const git = timelineFilter('git');
-    expect([git({ kind: 'pr.opened' }), git({ kind: 'git.rebase' }), git({ kind: 'task.done' })]).toEqual([
-      true,
-      true,
-      false,
-    ]);
+    expect([
+      git({ kind: 'pr.opened' }),
+      git({ kind: 'git.rebase' }),
+      git({ kind: 'git.base_sync_failed' }),
+      git({ kind: 'task.done' }),
+    ]).toEqual([true, true, true, false]);
   });
 });
