@@ -45,8 +45,10 @@ itself at any time no task is in flight.
 When a launch **creates** the integration branch (it doesn't exist yet):
 
 1. The core fetches `origin/<base>` in the project's repository
-   (`gh::fetch_branches(repo, [base], FETCH_DEADLINE)`, under the `pr_watch` guard
-   like `rebase_base`, so it never runs beside the PR watcher's fetch).
+   (`gh::fetch_branches(repo, &[&gh::branch_refspec(base)], FETCH_DEADLINE)`: the
+   explicit refspec updates `origin/<base>` even in a single-branch clone; under the
+   `pr_watch` guard like `rebase_base`, so it never runs beside the PR watcher's
+   fetch). A repository with no `origin` remote gets no fetch and no `fetch_error`.
 2. Start point: `origin/<base>` when that ref exists (fetched now, or as last
    fetched when the fetch failed); otherwise the local `<base>` (a repository with
    no `origin`, or a base that exists only locally).
@@ -61,6 +63,10 @@ When a launch **creates** the integration branch (it doesn't exist yet):
    extra line: `The core could not fetch origin/<base> (<error>): the integration
    branch starts from <ref> as last fetched; call mcp__orch__rebase_base before
    creating tasks once the network is back.`
+
+A feature linked to an existing pull request (`pr_link`) is left out of §3.1 and
+§3.2: its integration branch is the PR's own head, which the core never rewrites
+on its own (the PR watcher and `rebase_base` handle "behind" as today).
 
 A launch that **reuses** an existing integration branch (feature launched again)
 does not move it at launch: §3.2 brings it up to date.
@@ -97,6 +103,11 @@ branch ("base sync"):
    once; the sync, the move to Planning and the message to the lead follow on a
    background thread, in that order. The run stays in `spec_gate` until then, so
    no task can be created on the old history (tasks are refused before Planning).
+   The approval is recorded before the thread starts, so a core restart (or a
+   thread that dies) must not leave the run in `spec_gate` with no gate left to
+   answer: at startup the reconciler finishes any run still in `spec_gate` whose
+   spec gate is decided as approved (move to Planning, then tell the lead that
+   the base sync did not run).
 
 ### 3.3 `rebase_base` from the spec step on
 

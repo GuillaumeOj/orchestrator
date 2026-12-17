@@ -41,6 +41,9 @@
 - `WorktreeRow.base` readers: `orch-git/cleanup.rs:175-176` (unmerged_commits / merged against base) and `worktree.rs:226`. Keep it the plain branch name or cleanup compares against a stale local `main`
   (pre-existing; fine). Do NOT put `origin/main` in it. `pr_link_tests.rs:198` asserts the row keeps the PR base.
 - `spec_decided` currently runs under the inbox decide call: moving to a thread must keep `sent`/`effect` semantics (`inbox.rs:1048`), and tests that assert Planning right after approve (`team.rs:3061-3076`, `inbox.rs:1721,1776`, e2e `e2e_fake_claude.rs:584`) now need a wait.
+- Crash/stop during the background sync: the spec gate is already decided but the run is still `spec_gate`. Add a reconcile step at startup
+  (decided approved spec gate + run in `spec_gate` -> `advance_run(Planning)` + message to the lead without the sync) and test it.
+- Linked features (`feature.pr_link`): skip the launch start point and the base sync (spec §3.1/§3.2); their integration branch is the PR head.
 - Lock order: the thread takes `pr_watch` for the fetch, releases, then `after_rebase` retakes it: don't nest (std Mutex, not reentrant).
 - Lead busy: by approval time the lead normally ended its turn (it was told to), but its Stop may not be recorded yet: expect flaky `lead_busy`; consider a short wait/retry.
 - `intake/work.rs:1075` maps `run.state spec_gate->planning` to `spec_approved`: that now fires after the sync, fine.
