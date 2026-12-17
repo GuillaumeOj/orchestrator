@@ -224,8 +224,9 @@ fn a_branch_only_behind_the_pr_head_fast_forwards_and_unlinked_features_have_no_
     assert_eq!(after, fx.origin_sha(), "fast-forwarded to the PR head");
     assert_eq!(g(&lead_wt(rt), &["rev-list", "--count", &format!("{before}..{after}")]).trim(), "1");
     assert!(ok(rt, LEAD, "rebase_base", json!({"onto": "pr_head"})).contains("nothing to rebase"));
-    // The base keeps its states.
-    assert!(call(rt, LEAD, "rebase_base", json!({})).1.contains("while integrating"));
+    // The base too, from the spec step on (fix-rebase-on-base §3.3).
+    let (_, text) = call(rt, LEAD, "rebase_base", json!({}));
+    assert!(!text.contains("from the spec step on"), "{text}");
     let _ = run;
 
     let plain = rt.launch(&LaunchSpec { pr: None, slug: "plain".into(), base: None, ..spec(&fx, "plain") }).unwrap();

@@ -268,6 +268,9 @@ pub struct Runtime {
     pub(crate) watches: crate::worktree_watch::Watches,
     /// The PR watcher's fetch clock; held for each PR check.
     pub(crate) pr_watch: Mutex<crate::pr::PrWatch>,
+    /// How long the base sync at spec approval waits for the lead to be idle
+    /// ([`crate::rebase::LEAD_IDLE_WAIT`]; tests shorten it).
+    pub(crate) lead_idle_wait: Mutex<Duration>,
     /// The `gh auth refresh` running for the user ([`Runtime::gh_grant_scope`]), and who hears its end.
     pub(crate) gh_grant: Mutex<Option<crate::gh_access::Grant>>,
     pub(crate) grant_sink: Mutex<Option<crate::gh_access::GrantSink>>,
@@ -621,6 +624,7 @@ impl Runtime {
             probing: Default::default(),
             claude_servers: Default::default(),
             pr_watch: Default::default(),
+            lead_idle_wait: Mutex::new(crate::rebase::LEAD_IDLE_WAIT),
             outcome_sink: Mutex::new(None),
             now: Default::default(),
             watches: Default::default(),
@@ -899,6 +903,8 @@ impl Runtime {
             self.requeue_injected_unseen(None, "restart");
             // Approved sandbox allowances whose restart the last run never did.
             self.sandbox_restarts_after_restart();
+            // A spec approved just before the stop: its run goes on to Planning.
+            self.finish_approved_spec_gates();
             for id in report.to_resume() {
                 if let Err(e) = self.spawn(&id, None) {
                     self.event(&id, "resume_failed", json!(e.to_string()));
@@ -916,9 +922,20 @@ impl Runtime {
         kind: &orch_protocol::WorktreeKindSpec,
         base: Option<&str>,
     ) -> Result<crate::store::WorktreeRow> {
+        self.create_worktree_from(repo, kind, base, None)
+    }
+
+    /// [`Runtime::create_worktree`], a new branch cut from `start` (not tracked).
+    pub(crate) fn create_worktree_from(
+        &self,
+        repo: &Path,
+        kind: &orch_protocol::WorktreeKindSpec,
+        base: Option<&str>,
+        start: Option<&str>,
+    ) -> Result<crate::store::WorktreeRow> {
         preflight::check_git()?;
         let repo = worktree::toplevel(repo).with_context(|| format!("{} is not a git repository", repo.display()))?;
-        worktree::ensure(&self.store, &repo, kind, base, None)
+        worktree::ensure_from(&self.store, &repo, kind, base, start, None)
     }
 
     pub fn start(&self, spec: &AgentSpec) -> Result<AgentRecord> {

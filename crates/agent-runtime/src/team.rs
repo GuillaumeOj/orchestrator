@@ -29,6 +29,7 @@ use orch_team::{FeatureCtx, RoleDef, RunState, TaskStatus, Team, rules};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::rebase::SpecSync;
 use crate::role::Role;
 use crate::runtime::Runtime;
 use crate::state::AgentState;
@@ -226,6 +227,14 @@ pub(crate) fn panic_message(p: &(dyn std::any::Any + Send)) -> String {
 
 pub fn agent_id_for(slug: &str, node: &str, n: u32) -> String {
     format!("{slug}-{node}-{n}")
+}
+
+/// The start point of a new integration branch (spec §3.1, `run.launched`).
+struct LaunchStart {
+    /// `origin/<base>` or the local `<base>`.
+    point: String,
+    sha: String,
+    fetch_error: Option<String>,
 }
 
 /// The state a run is in or, paused or deferred, the one it resumes into.
@@ -517,10 +526,16 @@ impl Runtime {
             team.version += 1;
         }
         self.db.save_team(&team, &roles, now)?;
-        let row = self.create_worktree(
+        // §3.1: a new integration branch starts from a fresh `origin/<base>`
+        // (a linked feature's is the PR head; an existing one is kept).
+        let start = (feature.pr_link.is_none()
+            && !orch_git::worktree::branch_exists(&project.path, &feature.integration_branch()))
+        .then(|| self.launch_start(&project.path, &feature.base));
+        let row = self.create_worktree_from(
             &project.path,
             &WorktreeKindSpec::Integration { feature: feature.slug.clone(), branch: feature.branch.clone() },
             Some(&feature.base),
+            start.as_ref().map(|s| s.point.as_str()),
         )?;
         let mut feature = feature;
         feature.integration_worktree = Some(row.path.clone());
@@ -548,16 +563,29 @@ impl Runtime {
         if spec.off_hours {
             self.mark_off_hours(None, Some(&run.id), true)?;
         }
-        self.run_event(
-            &run.id,
-            None,
-            "run.launched",
-            json!({"team": team.id, "version": team.version, "feature": feature.slug}),
-        );
+        let mut launched = json!({"team": team.id, "version": team.version, "feature": feature.slug});
+        if let Some(s) = &start {
+            launched["start_point"] = json!(s.point);
+            launched["start_sha"] = json!(s.sha);
+            if let Some(e) = &s.fetch_error {
+                launched["fetch_error"] = json!(e);
+            }
+        }
+        self.run_event(&run.id, None, "run.launched", launched);
+        // §3.1.5: the lead brings the base in itself once the network is back.
+        let note = start.as_ref().and_then(|s| {
+            s.fetch_error.as_ref().map(|e| {
+                format!(
+                    "The core could not fetch origin/{} ({e}): the integration branch starts from {} as last \
+                     fetched; call mcp__orch__rebase_base before creating tasks once the network is back.",
+                    feature.base, s.point
+                )
+            })
+        });
         let cx = RunCtx { run: run.clone(), feature: feature.clone(), team, roles, project };
         // A launch that fails from here ends its run: a draft left behind
         // would count as the feature's running team forever.
-        match self.start_lead(&cx, &lead.id, &row) {
+        match self.start_lead(&cx, &lead.id, &row, note.as_deref()) {
             Ok(()) => self.set_run_state(&run.id, RunState::Spec, "launched"),
             Err(e) => {
                 let _ = self.set_run_state(&run.id, RunState::Failed, &format!("launch failed: {e:#}"));
@@ -569,11 +597,35 @@ impl Runtime {
     /// The lead of a new run, on the integration worktree, with the brief as
     /// its first turn. A feature launched again keeps its earlier agents: the
     /// new lead takes the next free number.
-    fn start_lead(&self, cx: &RunCtx, lead: &str, row: &orch_store::WorktreeRow) -> Result<()> {
+    /// `note`: one more line after the brief.
+    fn start_lead(&self, cx: &RunCtx, lead: &str, row: &orch_store::WorktreeRow, note: Option<&str>) -> Result<()> {
         let feature = &cx.feature;
         let rec = self.add_team_agent(cx, lead, self.free_agent_number(&feature.slug, lead)?, row)?;
-        self.deliver_kind(&rec.id, &self.lead_brief(cx), TurnKind::Task)?;
+        let brief = match note {
+            Some(n) => format!("{}\n\n{n}", self.lead_brief(cx)),
+            None => self.lead_brief(cx),
+        };
+        self.deliver_kind(&rec.id, &brief, TurnKind::Task)?;
         Ok(())
+    }
+
+    /// Where a new integration branch starts (spec §3.1): `origin/<base>`,
+    /// fetched now (under the PR watcher's guard), or as last fetched when
+    /// the fetch failed; the local `<base>` when there is no such ref. No
+    /// `origin` remote: no fetch.
+    fn launch_start(&self, repo: &std::path::Path, base: &str) -> LaunchStart {
+        let fetch_error = orch_git::worktree::has_origin(repo)
+            .then(|| {
+                let _watch = self.pr_watch.lock().unwrap_or_else(|e| e.into_inner());
+                orch_git::gh::fetch_branches(repo, &[&orch_git::gh::branch_refspec(base)], crate::pr::FETCH_DEADLINE)
+                    .err()
+                    .map(|e| format!("{e:#}"))
+            })
+            .flatten();
+        let point =
+            if orch_git::worktree::remote_branch_exists(repo, base) { format!("origin/{base}") } else { base.into() };
+        let sha = orch_git::gh::rev_sha(repo, &point).unwrap_or_default();
+        LaunchStart { point, sha, fetch_error }
     }
 
     /// A lead's first turn: the user's brief and what to do with it.
@@ -2295,11 +2347,24 @@ impl Runtime {
     /// The user decided the spec gate (FR-704).
     pub(crate) fn spec_decided(&self, payload: &Value, agent: Option<&str>, approved: bool, message: Option<&str>) {
         let Some(run_id) = payload.get("run").and_then(Value::as_str) else { return };
-        let r = if approved {
-            self.advance_run(run_id, RunState::Planning, "spec approved").map(|_| {
-                "ORCH: approved: proceed. The user approved the spec. Create the tasks with mcp__orch__create_task (each to one node, with depends_on); they start by themselves.".to_string()
-            })
-        } else {
+        if approved {
+            // §3.2: the base sync needs the network: the decision returns at
+            // once, the run stays `spec_gate` until the sync is done. A linked
+            // feature (its branch is the PR head) or a repository with no
+            // `origin` has nothing to bring in.
+            let syncs = self
+                .run_ctx(run_id)
+                .is_ok_and(|cx| cx.feature.pr_link.is_none() && orch_git::worktree::has_origin(&cx.project.path));
+            match self.me.upgrade().filter(|_| syncs) {
+                Some(me) => {
+                    let (run, agent) = (run_id.to_string(), agent.map(str::to_string));
+                    std::thread::spawn(move || me.spec_approved(&run, agent.as_deref(), SpecSync::Run));
+                }
+                None => self.spec_approved(run_id, agent, SpecSync::Skip),
+            }
+            return;
+        }
+        let r = {
             let in_app = self.run_ctx(run_id).is_ok_and(|cx| cx.fctx().docs_in_app());
             self.advance_run(run_id, RunState::Spec, "spec sent back").map(|_| {
                 format!(
@@ -2382,6 +2447,16 @@ pub(crate) mod tests {
     use orch_git::fixtures::scratch_repo;
     use orch_protocol::{InboxDecision, McpMsg};
     use std::sync::Arc;
+
+    /// Waits (at most 20 s) for `run` to leave `spec_gate` after an approval:
+    /// with an `origin`, the base sync runs on a thread first (spec §3.2.8).
+    pub(crate) fn wait_planned(rt: &Runtime, run: &str) {
+        let t = std::time::Instant::now();
+        while rt.db.run(run).unwrap().map(|r| effective(&r)) == Some(RunState::SpecGate) {
+            assert!(t.elapsed() < std::time::Duration::from_secs(20), "the approval never moved {run} on");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
 
     /// §3.6 (F9): a panic in one step of a run is a `tick_panic` event, and
     /// the run's other steps carry on (here: delivery), so do later ticks.

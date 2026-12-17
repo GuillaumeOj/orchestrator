@@ -254,7 +254,7 @@ pub fn apply(t: &mut Tracker, event: &HookEvent, p: &HookPayload) -> Vec<Effect>
     fx
 }
 
-fn is_busy(s: AgentState) -> bool {
+pub(crate) fn is_busy(s: AgentState) -> bool {
     matches!(s, AgentState::Working | AgentState::WaitingForYou | AgentState::WaitingGate | AgentState::Queued)
 }
 

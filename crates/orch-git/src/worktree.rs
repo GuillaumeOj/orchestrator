@@ -160,6 +160,11 @@ pub fn remote_branch_exists(repo: &Path, branch: &str) -> bool {
     git_ok(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/origin/{branch}")])
 }
 
+/// The repository has an `origin` remote.
+pub fn has_origin(repo: &Path) -> bool {
+    git_ok(repo, &["remote", "get-url", "origin"])
+}
+
 /// Creates (or finishes creating) a worktree. Each step is idempotent:
 /// 1. DB row `creating`; 2. `git worktree add` unless git already has it;
 /// 3. `git worktree lock` unless locked; 4. row `ready`.
@@ -171,6 +176,20 @@ pub fn ensure(
     repo: &Path,
     kind: &WorktreeKindSpec,
     base: Option<&str>,
+    agent_id: Option<&str>,
+) -> Result<WorktreeRow> {
+    ensure_from(store, repo, kind, base, None, agent_id)
+}
+
+/// [`ensure`], a new branch cut from `start` (any rev, e.g. `origin/main`,
+/// not tracked) instead of `base`; the row's `base` stays `base`. An
+/// existing branch or worktree is used as it is.
+pub fn ensure_from(
+    store: &dyn WorktreeLedger,
+    repo: &Path,
+    kind: &WorktreeKindSpec,
+    base: Option<&str>,
+    start: Option<&str>,
     agent_id: Option<&str>,
 ) -> Result<WorktreeRow> {
     let given = real(repo);
@@ -201,11 +220,15 @@ pub fn ensure(
         created_at_ms: orch_protocol::now_ms(),
     };
     store.put_row(row.clone())?;
-    complete(store, &row)
+    complete_from(store, &row, start)
 }
 
 /// Steps 2–4 for a row in `creating` (also used by the reconciler).
 pub fn complete(store: &dyn WorktreeLedger, row: &WorktreeRow) -> Result<WorktreeRow> {
+    complete_from(store, row, None)
+}
+
+fn complete_from(store: &dyn WorktreeLedger, row: &WorktreeRow, start: Option<&str>) -> Result<WorktreeRow> {
     let repo = &row.repo;
     // Relative links survive a joint move of the repo and its sibling folder.
     git(repo, &["config", "worktree.useRelativePaths", "true"])?;
@@ -222,6 +245,12 @@ pub fn complete(store: &dyn WorktreeLedger, row: &WorktreeRow) -> Result<Worktre
             // Someone else's branch (a PR head): cut from its remote, never
             // from the base, also when the reconciler finishes the row.
             git(repo, &["worktree", "add", "-q", "--track", "-b", &row.branch, &p, &remote])?;
+        } else if let Some(start) = start {
+            if start.starts_with('-') {
+                bail!("invalid start point {start:?}");
+            }
+            // Never tracking the start point: the branch is pushed under its own name.
+            git(repo, &["worktree", "add", "-q", "--no-track", "-b", &row.branch, &p, start])?;
         } else {
             git(repo, &["worktree", "add", "-q", "-b", &row.branch, &p, &row.base])?;
         }
@@ -393,6 +422,28 @@ mod tests {
         assert!(list(&repo).unwrap().iter().any(|w| real(&w.path) == p2 && w.locked));
         assert_eq!(others(&repo, &row.path), vec![p2]);
         assert_eq!(common_dir(&row.path).unwrap(), repo.join(".git"));
+    }
+
+    #[test]
+    fn a_start_point_is_not_tracked_and_the_row_keeps_the_base() {
+        let (_d, repo) = scratch_repo();
+        let store = MemLedger::default();
+        assert!(!has_origin(&repo));
+        // `origin/main` one commit ahead of the local `main`.
+        let main = git(&repo, &["rev-parse", "main"]).unwrap().trim().to_string();
+        crate::fixtures::commit_file(&repo, "new.txt", "x", "ahead");
+        let ahead = git(&repo, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        git(&repo, &["update-ref", "refs/remotes/origin/main", &ahead]).unwrap();
+        git(&repo, &["reset", "-q", "--hard", &main]).unwrap();
+        let kind = WorktreeKindSpec::Integration { feature: "f".into(), branch: None };
+        let row = ensure_from(&store, &repo, &kind, Some("main"), Some("origin/main"), None).unwrap();
+        assert_eq!(row.base, "main", "the row keeps the branch name");
+        assert_eq!(git(&row.path, &["rev-parse", "HEAD"]).unwrap().trim(), ahead);
+        let up = git(&repo, &["config", "--get", "branch.orch/f/integration.merge"]);
+        assert!(up.as_ref().map_or(true, |s| s.trim().is_empty()), "not tracking: {up:?}");
+        // An existing branch is never moved by a start point.
+        let again = ensure_from(&store, &repo, &kind, Some("main"), Some("main"), None).unwrap();
+        assert_eq!(git(&again.path, &["rev-parse", "HEAD"]).unwrap().trim(), ahead);
     }
 
     #[test]

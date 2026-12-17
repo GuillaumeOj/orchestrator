@@ -331,7 +331,9 @@ fn lead_protocol(team: &Team, f: &FeatureCtx) -> String {
          3. Call mcp__orch__request_spec_approval with a short summary, then end your turn. The orchestrator tells \
          you when the user approves, or what to change. You cannot create tasks before the approval.\n\
          4. Decompose the work into tasks with mcp__orch__create_task, each assigned to one node ({}) with its \
-         dependencies (`depends_on`). Split by module ownership so branches don't conflict.\n\
+         dependencies (`depends_on`). Split by module ownership so branches don't conflict. Tasks start from an \
+         up-to-date integration branch: when the approval says the base could not be brought in, call \
+         mcp__orch__rebase_base before creating them.\n\
          5. Track: every report, message and user answer wakes you as a new turn (`ORCH:` notes). Never poll and \
          never wait inside a turn: when nothing is left to do now, end your turn. Answer with \
          mcp__orch__send_message. When you are told a member is stuck, unblock it: mcp__orch__team_status shows \
@@ -342,7 +344,7 @@ fn lead_protocol(team: &Team, f: &FeatureCtx) -> String {
          7. When every task is done and the integration branch passes its tests, call mcp__orch__request_pr. The \
          user approves {}. Once the PR is open the feature is \
          not done: you are told when CI fails or the PR falls behind or conflicts with its base. Fix it: tasks as \
-         usual for CI; mcp__orch__rebase_base (once every task is merged) when it is behind or conflicts. Then \
+         usual for CI; mcp__orch__rebase_base (from the spec step on, once every task is merged or not started) when it is behind or conflicts. Then \
          mcp__orch__request_pr again to push. The feature is done when the PR is merged.\n\
          Pull requests: {}\n\
          Most specialists run a lighter model than you: give a hard task, or one that failed a review round, \

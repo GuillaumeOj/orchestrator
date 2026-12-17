@@ -5,19 +5,228 @@
 //! A feature on someone else's PR can also bring the PR head in (`onto:
 //! "pr_head"`, allow-launch-team-on-update-pr §5.4).
 
+use std::time::{Duration, Instant};
+
 use anyhow::{Result, anyhow, bail};
 use governor::TurnKind;
 use orch_git::commit::{self, RebaseOutcome};
 use orch_git::gh;
+use orch_protocol::InboxDecision;
 use orch_team::{RunState, TaskStatus};
 use serde_json::{Value, json};
 
 use crate::pr::FETCH_DEADLINE;
 use crate::runtime::Runtime;
+use crate::state::AgentState;
 use crate::store::AgentRecord;
 use crate::team::{RunCtx, effective};
 
+/// How long the base sync waits for the lead's turn to end (spec §3.2.4).
+pub(crate) const LEAD_IDLE_WAIT: Duration = Duration::from_secs(10);
+
+/// The states `rebase_base` brings the base in from (spec §3.3).
+fn base_rebase_allowed(state: RunState) -> bool {
+    matches!(
+        state,
+        RunState::Spec | RunState::Planning | RunState::Executing | RunState::Integrating | RunState::PrOpen
+    )
+}
+
+/// What runs between a spec approval and the move to Planning (spec §3.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SpecSync {
+    /// No base sync: a linked feature, or no `origin` remote.
+    Skip,
+    /// The base sync runs.
+    Run,
+    /// The core restarted before it ran (the startup reconcile).
+    Missed,
+}
+
+/// What the base sync did: nothing to bring in, `n` new base commits
+/// rebased in, or why it was skipped (worded for the lead).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BaseSync {
+    UpToDate,
+    Rebased(u32),
+    Failed(String),
+}
+
 impl Runtime {
+    /// The run's tasks a rebase would leave on the old history: anything
+    /// but Done, or Ready/Backlog with no branch yet (`rebase_base` and the
+    /// base sync).
+    pub(crate) fn tasks_in_flight(&self, run_id: &str) -> Result<Vec<String>> {
+        Ok(self
+            .db
+            .tasks(None, None, Some(run_id))?
+            .into_iter()
+            .filter(|t| {
+                !(t.status == TaskStatus::Done
+                    || matches!(t.status, TaskStatus::Ready | TaskStatus::Backlog) && t.branch.is_none())
+            })
+            .map(|t| format!("{} ({})", t.handle(), t.status.label()))
+            .collect())
+    }
+
+    /// The spec was approved: the base sync (when `how` says so), then
+    /// Planning, then the lead is told, in that order (spec §3.2).
+    pub(crate) fn spec_approved(&self, run_id: &str, agent: Option<&str>, how: SpecSync) {
+        let cx = match self.run_ctx(run_id) {
+            Ok(cx) => cx,
+            Err(e) => return self.event("-", "team_error", json!({"run": run_id, "error": e.to_string()})),
+        };
+        let onto = format!("origin/{}", cx.feature.base);
+        let sync = match how {
+            SpecSync::Skip => BaseSync::UpToDate,
+            SpecSync::Run => self.base_sync(&cx),
+            SpecSync::Missed => BaseSync::Failed("the core restarted before it ran".into()),
+        };
+        // The existing "Create the tasks…" sentence closes every variant.
+        const TASKS: &str = "the tasks with mcp__orch__create_task (each to one node, with depends_on); they start by \
+                             themselves.";
+        let text = match sync {
+            BaseSync::UpToDate => format!("ORCH: approved: proceed. The user approved the spec. Create {TASKS}"),
+            BaseSync::Rebased(n) => format!(
+                "ORCH: approved: proceed. The user approved the spec. The integration branch was rebased onto {onto} \
+                 ({n} new commits from {}). Create {TASKS}",
+                cx.feature.base
+            ),
+            BaseSync::Failed(why) => format!(
+                "ORCH: approved: proceed. The user approved the spec. The integration branch could not be brought up \
+                 to date with {onto} ({why}). Call mcp__orch__rebase_base (fix any conflict, then mcp__orch__commit) \
+                 before creating tasks. Then create {TASKS}"
+            ),
+        };
+        match self.advance_run(run_id, RunState::Planning, "spec approved") {
+            Ok(_) => {
+                if let Some(a) = agent {
+                    let _ = self.deliver_user(a, &text);
+                }
+            }
+            Err(e) => self.event("-", "team_error", json!({"run": run_id, "error": e.to_string()})),
+        }
+    }
+
+    /// Brings `origin/<base>` into the integration branch before the tasks
+    /// (spec §3.2): fetched, then rebased by the core when nothing can be
+    /// on the old history; skipped (never forced) otherwise, and a conflict
+    /// aborted. A skip is on the timeline (`git.base_sync_failed`).
+    pub(crate) fn base_sync(&self, cx: &RunCtx) -> BaseSync {
+        let base = &cx.feature.base;
+        let onto = format!("origin/{base}");
+        let Some(lead) = self.lead_of(cx) else { return BaseSync::UpToDate };
+        let wt = &lead.worktree;
+        let fail = |reason: &str, extra: Value, why: String| {
+            let mut detail = json!({"base": base, "onto": onto, "reason": reason});
+            if let (Some(d), Value::Object(m)) = (detail.as_object_mut(), extra) {
+                d.extend(m);
+            }
+            self.run_event(&cx.run.id, Some(&lead.id), "git.base_sync_failed", detail);
+            BaseSync::Failed(why)
+        };
+        let fetched = {
+            let _watch = self.pr_watch.lock().unwrap_or_else(|e| e.into_inner());
+            gh::fetch_branches(wt, &[&gh::branch_refspec(base)], FETCH_DEADLINE)
+        };
+        if let Err(e) = fetched {
+            let e = format!("{e:#}");
+            return fail("fetch", json!({"error": e}), format!("fetching {onto} failed: {e}"));
+        }
+        if orch_git::cleanup::is_merged(wt, &onto, "HEAD") {
+            return BaseSync::UpToDate;
+        }
+        let insp = orch_git::worktree::inspect(wt);
+        if !insp.in_progress.is_empty() || insp.dirty > 0 {
+            return fail(
+                "dirty",
+                json!({}),
+                "the integration worktree has uncommitted changes or a git operation in progress".into(),
+            );
+        }
+        if !self.lead_goes_idle(&lead.id) {
+            return fail("lead_busy", json!({}), "you were working".into());
+        }
+        match self.tasks_in_flight(&cx.run.id) {
+            Ok(busy) if busy.is_empty() => {}
+            Ok(busy) => {
+                let why = format!("tasks in flight: {}", busy.join(", "));
+                return fail("tasks_in_flight", json!({"tasks": busy}), why);
+            }
+            Err(e) => {
+                return fail("tasks_in_flight", json!({"tasks": []}), format!("the tasks could not be read: {e:#}"));
+            }
+        }
+        let gitconfig = self.agent_gitconfig(&lead.id);
+        let r = commit::rebase_worktree(wt, &onto, gitconfig.as_deref());
+        let integ = cx.feature.integration_branch();
+        let audit = |decision: &str, detail: Value| {
+            let _ = self.db.audit("core", Some(&lead.id), "rebase", Some(&integ), decision, detail);
+        };
+        match r {
+            Ok(RebaseOutcome::Rebased { from, to }) => {
+                let n = orch_git::cleanup::ahead_behind(wt, &onto, &from).0;
+                let moved = self.after_rebase(cx, &lead, &from, &to, &onto, true);
+                audit("ok", json!({"from": from, "to": to, "auto": true, "branches_moved": moved}));
+                BaseSync::Rebased(n)
+            }
+            Ok(RebaseOutcome::Conflict { files, .. }) => {
+                // Never left stopped for the lead to find: the branch is back where it was.
+                let _ = commit::rebase_abort(wt, gitconfig.as_deref());
+                audit("conflict", json!({"files": files, "auto": true}));
+                let why = format!("conflicts in {}", files.join(", "));
+                fail("conflict", json!({"files": files}), why)
+            }
+            Ok(RebaseOutcome::UpToDate | RebaseOutcome::Aborted) => BaseSync::UpToDate,
+            // A change or operation that appeared since the check.
+            Err(e) => fail("dirty", json!({"error": format!("{e:#}")}), format!("{e:#}")),
+        }
+    }
+
+    /// The lead is not in a turn, or its turn ends within
+    /// [`Runtime::lead_idle_wait`] (its Stop may land just after the approval).
+    fn lead_goes_idle(&self, lead: &str) -> bool {
+        let wait = *self.lead_idle_wait.lock().unwrap_or_else(|e| e.into_inner());
+        let start = Instant::now();
+        loop {
+            let state = self.store.read(|s| s.agents.get(lead).map(|a| a.tracker.state));
+            if !state.is_some_and(|s| crate::state::is_busy(s) || s == AgentState::Starting) {
+                return true;
+            }
+            let left = wait.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                return false;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(100)));
+        }
+    }
+
+    /// At startup: a run left in `spec_gate` whose spec gate was approved
+    /// (the core stopped during the base sync) goes on to Planning, and its
+    /// lead is told the sync did not run (spec §3.2.8).
+    pub(crate) fn finish_approved_spec_gates(&self) {
+        let approve = [orch_store::tag(&InboxDecision::Approve), orch_store::tag(&InboxDecision::AlwaysAllow)];
+        for run in self.db.runs(None, true).unwrap_or_default() {
+            if effective(&run) != RunState::SpecGate {
+                continue;
+            }
+            // The run's latest spec gate: approved, not pending again since.
+            let gate = self.store.read(|s| {
+                s.inbox
+                    .iter()
+                    .filter(|i| {
+                        i.kind == "gate" && i.payload.get("action").and_then(Value::as_str) == Some("spec_approval")
+                    })
+                    .filter(|i| i.payload.get("run").and_then(Value::as_str) == Some(run.id.as_str()))
+                    .max_by_key(|i| i.id)
+                    .cloned()
+            });
+            if let Some(g) = gate.filter(|g| !g.pending() && g.decision.as_ref().is_some_and(|d| approve.contains(d))) {
+                self.spec_approved(&run.id, g.agent_id.as_deref(), SpecSync::Missed);
+            }
+        }
+    }
+
     /// `rebase_base {abort?, onto?}` (lead only; checked by the caller).
     pub(crate) fn rebase_base(&self, cx: &RunCtx, rec: &AgentRecord, args: &Value) -> Result<(String, Value)> {
         let gitconfig = self.agent_gitconfig(&rec.id);
@@ -46,23 +255,18 @@ impl Runtime {
             if !matches!(state, RunState::Planning | RunState::Executing | RunState::Integrating | RunState::PrOpen) {
                 bail!("the PR head is brought in once the spec is approved (this run is {})", state.label());
             }
-        } else if !matches!(state, RunState::Integrating | RunState::PrOpen) {
-            bail!("the base is brought in while integrating or once the PR is open (this run is {})", state.label());
+        } else if !base_rebase_allowed(state) {
+            bail!(
+                "the base is brought in from the spec step on, while the run is not at a gate, finished or a draft \
+                 (this run is {})",
+                state.label()
+            );
         }
         if self.pending_pr_gate(&rec.id, Some(&cx.run.id)) {
             bail!("a pull request or update request is waiting for the user: the rebase would change what it pushes");
         }
         // A task in progress would be built on the old history.
-        let busy: Vec<String> = self
-            .db
-            .tasks(None, None, Some(&cx.run.id))?
-            .into_iter()
-            .filter(|t| {
-                !(t.status == TaskStatus::Done
-                    || matches!(t.status, TaskStatus::Ready | TaskStatus::Backlog) && t.branch.is_none())
-            })
-            .map(|t| format!("{} ({})", t.handle(), t.status.label()))
-            .collect();
+        let busy = self.tasks_in_flight(&cx.run.id)?;
         if !busy.is_empty() {
             bail!("every task must be merged first; still open: {}", busy.join(", "));
         }
@@ -134,7 +338,7 @@ impl Runtime {
             Err(e) => ("failed", json!({"error": format!("{e:#}")})),
         };
         let moved = match &r {
-            Ok(RebaseOutcome::Rebased { from, to }) => self.after_rebase(cx, rec, from, to, base),
+            Ok(RebaseOutcome::Rebased { from, to }) => self.after_rebase(cx, rec, from, to, base, false),
             _ => vec![],
         };
         if !moved.is_empty() {
@@ -169,8 +373,16 @@ impl Runtime {
     /// run whose work is all in `from` moves to `to` (its worktree clean),
     /// the others' owners are told to sync; `git.rebase` on the timeline; the
     /// open PR checked. Under the PR watcher's guard, so a check never
-    /// interleaves. The moved branches.
-    fn after_rebase(&self, cx: &RunCtx, lead: &AgentRecord, from: &str, to: &str, onto: &str) -> Vec<String> {
+    /// interleaves. `auto`: the core's base sync at spec approval. The moved branches.
+    fn after_rebase(
+        &self,
+        cx: &RunCtx,
+        lead: &AgentRecord,
+        from: &str,
+        to: &str,
+        onto: &str,
+        auto: bool,
+    ) -> Vec<String> {
         let guard = self.pr_watch.lock().unwrap_or_else(|e| e.into_inner());
         let prefix = format!("orch/{}/", cx.feature.slug);
         let integ = cx.feature.integration_branch();
@@ -198,7 +410,7 @@ impl Runtime {
             Some(&lead.id),
             "git.rebase",
             json!({"from": from, "to": to, "onto": onto, "base": cx.feature.base, "base_commits": base_commits,
-                   "branches_moved": moved}),
+                   "branches_moved": moved, "auto": auto}),
         );
         drop(guard);
         for id in to_sync {
@@ -231,3 +443,7 @@ impl Runtime {
         moved
     }
 }
+
+#[cfg(test)]
+#[path = "base_sync_tests.rs"]
+mod tests;
