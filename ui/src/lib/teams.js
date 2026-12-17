@@ -226,10 +226,11 @@ export function timelineText(e) {
       const n = d.base_commits ?? 0;
       const base = d.base ?? 'main';
       const moved = d.branches_moved?.length ?? 0;
-      if (d.auto) {
-        return `brought ${base} into the feature before the tasks (${n} new commit${n === 1 ? '' : 's'})${moved ? ` · moved ${moved} branch${moved === 1 ? '' : 'es'}` : ''}`;
-      }
-      return `rebased the feature onto ${base} (${n} new commit${n === 1 ? '' : 's'} from ${base})${moved ? ` · moved ${moved} branch${moved === 1 ? '' : 'es'}` : ''}`;
+      const commits = `${n} new commit${n === 1 ? '' : 's'}`;
+      const head = d.auto
+        ? `brought ${base} into the feature before the tasks (${commits})`
+        : `rebased the feature onto ${base} (${commits} from ${base})`;
+      return `${head}${moved ? ` · moved ${moved} branch${moved === 1 ? '' : 'es'}` : ''}`;
     }
     case 'git.base_sync_failed':
       return baseSyncFailedText(d);
