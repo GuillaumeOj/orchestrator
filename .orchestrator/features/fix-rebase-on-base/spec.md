@@ -89,7 +89,9 @@ branch ("base sync"):
    - the integration worktree is dirty, or a rebase/merge is already in progress
      there (`reason: "dirty"`);
    - the lead is in a turn (its agent is working: it could be writing to the
-     worktree) (`reason: "lead_busy"`);
+     worktree) (`reason: "lead_busy"`). The lead's Stop may land just after the
+     approval, so the thread waits up to 10 s for the lead to be idle (polling,
+     clock injectable in tests) before it reports `lead_busy`;
    - a task of the run is in flight (same rule as `rebase_base`: anything but Done,
      or Ready/Backlog with no branch) (`reason: "tasks_in_flight"`).
 5. On a conflict the core **aborts** the rebase (the branch is back where it was)
