@@ -11,7 +11,7 @@ listed are unchanged.
   "start_point": "origin/main",          // the ref the integration branch was created from:
                                           // "origin/<base>" or "<base>" (local); absent when the
                                           // launch reused an existing integration branch
-  "start_sha": "6b0ce7d4…",              // full sha of that ref; absent with start_point
+  "start_sha": "6b0ce7d4…",              // full sha of that ref; present exactly when start_point is
   "fetch_error": "git fetch: timed out"  // only when the fetch at launch failed
 }
 ```
@@ -56,7 +56,7 @@ Launch with a failed fetch: the extra line of spec §3.1.5 after the brief.
 ## 4. `rebase_base` tool
 
 Arguments unchanged. Refusal text for a wrong state:
-`the base is brought in from the spec step on, never while a gate waits for the user (this run is <state>)`.
+`the base is brought in from the spec step on, while the run is not at a gate, finished or a draft (this run is <state>)`.
 
 MCP description (orch-mcp):
 `Bring the base branch in: fetch origin/<base> and rebase the integration branch onto it (task merges are kept). From the spec step on, once every task is merged or not started, and with no gate or PR/update request waiting for the user. On a conflict the rebase stops: fix the files, then call commit to continue; `abort` gives up and restores the branch. Then run the tests (and, once the PR is open, call request_pr to push).`
