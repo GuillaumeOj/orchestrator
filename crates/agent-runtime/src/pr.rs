@@ -1092,6 +1092,7 @@ mod tests {
         ok(&rt, LEAD, "commit", json!({"message": "spec"}));
         ok(&rt, LEAD, "request_spec_approval", json!({"summary": "s"}));
         rt.decide(pending_gate(&rt).unwrap().id, InboxDecision::Approve, None, None).unwrap();
+        crate::team::tests::wait_planned(&rt, &run.id);
         rt.set_run_state(&run.id, RunState::Integrating, "test").unwrap();
         Fx { _d: d, _rd: rd, rt, hub, offline, run: run.id, other }
     }
@@ -1428,7 +1429,7 @@ mod tests {
         assert_eq!(
             ev[0],
             json!({"from": from, "to": to, "onto": "origin/main", "base": "main", "base_commits": 1,
-                   "branches_moved": ["orch/fx/back-1"]})
+                   "branches_moved": ["orch/fx/back-1"], "auto": false})
         );
         assert!(rt.db.audit_log(Some(LEAD), 50).unwrap().iter().any(|a| a.action == "rebase" && a.decision == "ok"));
         assert!(ok(rt, LEAD, "rebase_base", json!({})).contains("nothing to rebase"));

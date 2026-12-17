@@ -387,7 +387,11 @@ through `orch-tasks` (Local or GitHub Issues, FR-501–503).
 - **Launch** (`launch(LaunchSpec)`): validates the team, snapshots it with its roles
   (`team_versions`, FR-308), creates or reuses the Feature, creates `orch/<slug>/integration` and
   the lead (`<slug>-<node>-1`) on it, queues the brief as its first turn and moves the run
-  `draft → spec`. A team agent is **not started** until its first turn is admitted: `pump_one`
+  `draft → spec`. A new integration branch (not a linked feature's) starts from `origin/<base>`,
+  fetched first (explicit refspec, under the PR watcher's guard; no `origin`: no fetch, the local
+  base), `--no-track`; the worktree row's `base` stays the branch name. `run.launched` has
+  `start_point`, `start_sha` and, offline, `fetch_error` (the lead's brief then says to call
+  `rebase_base`). A reused integration branch is not moved. A team agent is **not started** until its first turn is admitted: `pump_one`
   spawns a never-started agent (`--session-id`) the way it resumes a suspended one, within the
   live cap and the memory cap.
 - **Agents**: `AgentRecord.team = TeamSeat { run_id, node, feature_id, project_id, task }`. The role
@@ -428,7 +432,14 @@ through `orch-tasks` (Local or GitHub Issues, FR-501–503).
   outside the sandbox like a commit, hooks off; a conflict aborts and the branch's owner is told to
   sync; with `task`, the task → Done), `sync_integration` (specialist; a conflict is left in
   progress and the agent's `commit` concludes it).
-- **Gates**: spec approve → `planning` and "ORCH: approved: proceed…"; reject/reply → `spec` with
+- **Gates**: spec approve → base sync, then `planning` and "ORCH: approved: proceed…" (worded with
+  what the sync did). The sync (`rebase::base_sync`, on a thread: the decision returns at once and
+  the run stays `spec_gate` meanwhile; none for a linked feature or with no `origin`) fetches
+  `origin/<base>` and, unless it is already in, rebases the integration branch onto it (`git.rebase`
+  with `auto: true`); skipped when the worktree is dirty, the lead stays in a turn past 10 s, or a
+  task is in flight, and a conflict is aborted: `git.base_sync_failed {reason}`, and the lead is
+  told to call `rebase_base`. At startup a run still in `spec_gate` whose spec gate was approved
+  goes on to `planning` (the lead told the sync did not run). Reject/reply → `spec` with
   the user's words. A lead's `request_pr` → `pr_gate`; approved and opened → `pr_open` with the PR
   URL and number; declined or failed → `integrating`.
 - **Open PR** (`pr`): `pr_tick` (fetch thread, every 60 s, through `server::NetClock::step` in orchd and the app alike; none offline or on battery below 20 %)
@@ -446,7 +457,7 @@ through `orch-tasks` (Local or GitHub Issues, FR-501–503).
   (`foreign_replaced`); others refuse the request and the lead asks the user. A `gh pr create` URL
   with no number is looked up (`gh pr view <branch>`), else the run goes back to `integrating`. The
   run stays `pr_open` throughout; a merge moves it to `done` even while paused.
-- **Rebase** (`rebase`): the lead's `rebase_base` (integrating or pr_open; no PR or update gate
+- **Rebase** (`rebase`): the lead's `rebase_base` (spec, planning, executing, integrating or pr_open; no PR or update gate
   pending; every task done, or ready with no branch) fetches `origin/<base>` and rebases the
   integration branch (`--rebase-merges`); a conflict stops it, the lead's `commit` continues it,
   `abort` restores it. Once done, under the PR watcher's guard: each specialist branch of the run

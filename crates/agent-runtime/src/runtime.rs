@@ -268,6 +268,11 @@ pub struct Runtime {
     pub(crate) watches: crate::worktree_watch::Watches,
     /// The PR watcher's fetch clock; held for each PR check.
     pub(crate) pr_watch: Mutex<crate::pr::PrWatch>,
+    /// How long the base sync at spec approval waits for the lead to be idle
+    /// ([`crate::rebase::LEAD_IDLE_WAIT`]; tests shorten it).
+    pub(crate) lead_idle_wait: Mutex<Duration>,
+    /// Runs whose base sync at spec approval is running (spec §3.2.8).
+    pub(crate) base_syncing: Mutex<std::collections::BTreeSet<String>>,
     /// The `gh auth refresh` running for the user ([`Runtime::gh_grant_scope`]), and who hears its end.
     pub(crate) gh_grant: Mutex<Option<crate::gh_access::Grant>>,
     pub(crate) grant_sink: Mutex<Option<crate::gh_access::GrantSink>>,
@@ -621,6 +626,8 @@ impl Runtime {
             probing: Default::default(),
             claude_servers: Default::default(),
             pr_watch: Default::default(),
+            lead_idle_wait: Mutex::new(crate::rebase::LEAD_IDLE_WAIT),
+            base_syncing: Default::default(),
             outcome_sink: Mutex::new(None),
             now: Default::default(),
             watches: Default::default(),
@@ -899,6 +906,8 @@ impl Runtime {
             self.requeue_injected_unseen(None, "restart");
             // Approved sandbox allowances whose restart the last run never did.
             self.sandbox_restarts_after_restart();
+            // A spec approved just before the stop: its run goes on to Planning.
+            self.finish_approved_spec_gates();
             for id in report.to_resume() {
                 if let Err(e) = self.spawn(&id, None) {
                     self.event(&id, "resume_failed", json!(e.to_string()));
