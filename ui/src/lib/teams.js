@@ -136,6 +136,46 @@ function prBuildText(d) {
   return `built the PR branch for ${d.issue} (${bits.join(', ')})`;
 }
 
+/** `run.launched` (api-contract §1): where the integration branch started, and a failed fetch. */
+function runLaunchedText(d) {
+  let t = `launched ${d.team} v${d.version} on ${d.feature}`;
+  if (d.start_point) {
+    t += ` from ${d.start_point}${d.start_sha ? ` @${String(d.start_sha).slice(0, 7)}` : ''}`;
+  }
+  if (d.fetch_error) {
+    if (!d.start_point) {
+      // A reused integration branch: nothing says what the launch fell back to.
+      t += ` · could not fetch origin${d.base ? `/${d.base}` : ''}`;
+    } else {
+      const remote = d.start_point.startsWith('origin/');
+      const base = remote ? d.start_point.slice('origin/'.length) : d.start_point;
+      t += ` · could not fetch origin/${base}, used ${remote ? 'the last fetched copy' : `the local ${base}`}`;
+    }
+  }
+  return t;
+}
+
+/** `git.base_sync_failed` (api-contract §2): one text per reason, the base from the event. */
+function baseSyncFailedText(d) {
+  const base = d.base ?? 'main';
+  const onto = d.onto ?? `origin/${base}`;
+  const skipped = `did not bring ${base} in before the tasks`;
+  switch (d.reason) {
+    case 'conflict':
+      return `could not bring ${base} in before the tasks: ${d.files?.length ? `conflicts in ${d.files.join(', ')}` : 'conflicts'}; the lead rebases`;
+    case 'fetch':
+      return `could not fetch ${onto} before the tasks${d.error ? `: ${d.error}` : ''}`;
+    case 'dirty':
+      return `${skipped}: the integration worktree has changes`;
+    case 'lead_busy':
+      return `${skipped}: the lead was working`;
+    case 'tasks_in_flight':
+      return `${skipped}: tasks in flight${d.tasks?.length ? ` (${d.tasks.join(', ')})` : ''}`;
+    default:
+      return `${skipped}${d.reason ? `: ${spaced(d.reason)}` : ''}`;
+  }
+}
+
 /** One line per timeline event. */
 export function timelineText(e) {
   const d = e.detail ?? {};
@@ -155,7 +195,7 @@ export function timelineText(e) {
     case 'run.state':
       return `${runStateLabel(d.from)} → ${runStateLabel(d.to)}${d.why ? ` (${d.why})` : ''}`;
     case 'run.launched':
-      return `launched ${d.team} v${d.version} on ${d.feature}`;
+      return runLaunchedText(d);
     case 'agent.added':
       return `${d.node} joined on ${d.branch}`;
     case 'agent.fresh_session':
@@ -186,8 +226,13 @@ export function timelineText(e) {
       const n = d.base_commits ?? 0;
       const base = d.base ?? 'main';
       const moved = d.branches_moved?.length ?? 0;
+      if (d.auto) {
+        return `brought ${base} into the feature before the tasks (${n} new commit${n === 1 ? '' : 's'})${moved ? ` · moved ${moved} branch${moved === 1 ? '' : 'es'}` : ''}`;
+      }
       return `rebased the feature onto ${base} (${n} new commit${n === 1 ? '' : 's'} from ${base})${moved ? ` · moved ${moved} branch${moved === 1 ? '' : 'es'}` : ''}`;
     }
+    case 'git.base_sync_failed':
+      return baseSyncFailedText(d);
     case 'pr.opened':
       return `opened PR #${d.number}${forIssue(d)}`;
     case 'pr.status':
