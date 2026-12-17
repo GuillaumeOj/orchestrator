@@ -79,7 +79,11 @@ impl Runtime {
         let onto = format!("origin/{}", cx.feature.base);
         let sync = match how {
             SpecSync::Skip => BaseSync::UpToDate,
-            SpecSync::Run => self.base_sync(&cx),
+            SpecSync::Run => {
+                let s = self.base_sync(&cx);
+                self.base_syncing.lock().unwrap_or_else(|e| e.into_inner()).remove(run_id);
+                s
+            }
             SpecSync::Missed => BaseSync::Failed("the core restarted before it ran".into()),
         };
         // The existing "Create the tasks…" sentence closes every variant.
@@ -172,9 +176,15 @@ impl Runtime {
             }
             Ok(RebaseOutcome::Conflict { files, .. }) => {
                 // Never left stopped for the lead to find: the branch is back where it was.
-                let _ = commit::rebase_abort(wt, gitconfig.as_deref());
+                let aborted = commit::rebase_abort(wt, gitconfig.as_deref());
                 audit("conflict", json!({"files": files, "auto": true}));
-                let why = format!("conflicts in {}", files.join(", "));
+                let mut why = format!("conflicts in {}", files.join(", "));
+                if let Err(e) = aborted {
+                    // Left stopped: the lead must abort it before `rebase_base` can run again.
+                    why.push_str(&format!(
+                        "; the rebase could not be aborted ({e:#}): call mcp__orch__rebase_base with abort first"
+                    ));
+                }
                 fail("conflict", json!({"files": files}), why)
             }
             Ok(RebaseOutcome::UpToDate | RebaseOutcome::Aborted) => BaseSync::UpToDate,
@@ -207,7 +217,10 @@ impl Runtime {
     pub(crate) fn finish_approved_spec_gates(&self) {
         let approve = [orch_store::tag(&InboxDecision::Approve), orch_store::tag(&InboxDecision::AlwaysAllow)];
         for run in self.db.runs(None, true).unwrap_or_default() {
-            if effective(&run) != RunState::SpecGate {
+            // Not one whose sync runs now (the app recovers after it is live).
+            if effective(&run) != RunState::SpecGate
+                || self.base_syncing.lock().unwrap_or_else(|e| e.into_inner()).contains(&run.id)
+            {
                 continue;
             }
             // The run's latest spec gate: approved, not pending again since.
@@ -222,6 +235,23 @@ impl Runtime {
                     .cloned()
             });
             if let Some(g) = gate.filter(|g| !g.pending() && g.decision.as_ref().is_some_and(|d| approve.contains(d))) {
+                // The core may have stopped inside the sync's own rebase: the
+                // lead found the worktree clean at its gate, so a rebase left
+                // in progress is the core's, and the branch goes back as it was.
+                if let Some((cx, lead)) = self.run_ctx(&run.id).ok().and_then(|cx| self.lead_of(&cx).map(|l| (cx, l)))
+                    && commit::rebase_in_progress(&lead.worktree)
+                {
+                    let r = commit::rebase_abort(&lead.worktree, self.agent_gitconfig(&lead.id).as_deref());
+                    // Audited only: the timeline's reasons are the contract's (api-contract §2).
+                    let _ = self.db.audit(
+                        "core",
+                        Some(&lead.id),
+                        "rebase",
+                        Some(&cx.feature.integration_branch()),
+                        if r.is_ok() { "aborted" } else { "failed" },
+                        json!({"auto": true, "restart": true, "error": r.err().map(|e| format!("{e:#}"))}),
+                    );
+                }
                 self.spec_approved(&run.id, g.agent_id.as_deref(), SpecSync::Missed);
             }
         }
@@ -352,9 +382,15 @@ impl Runtime {
             decision,
             detail.clone(),
         );
+        // Before the tasks are merged (spec to executing), a PR is not the next step.
+        let next = if matches!(effective(&cx.run), RunState::Integrating | RunState::PrOpen) {
+            "Run the tests, then call mcp__orch__request_pr to push."
+        } else {
+            "Run the tests, then carry on with the spec and the tasks (no pull request yet)."
+        };
         let text = match r? {
             RebaseOutcome::Rebased { to, .. } => format!(
-                "Rebased {integ} onto {base} ({}){}. Run the tests, then call mcp__orch__request_pr to push.",
+                "Rebased {integ} onto {base} ({}){}. {next}",
                 &to[..to.len().min(12)],
                 if moved.is_empty() { String::new() } else { format!("; moved {}", moved.join(", ")) }
             ),

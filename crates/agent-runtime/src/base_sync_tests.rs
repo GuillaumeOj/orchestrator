@@ -434,3 +434,38 @@ fn the_base_sync_skips_tasks_in_flight() {
     let failed = &fx.events(&run, "git.base_sync_failed")[0];
     assert_eq!((failed["reason"].as_str(), failed["tasks"].clone()), (Some("tasks_in_flight"), json!([busy])));
 }
+
+/// The core stopped inside the sync's own rebase: at startup it is aborted
+/// (the branch back as it was) before the lead is told; a run whose sync
+/// thread is running is left to it.
+#[test]
+fn a_rebase_left_by_the_sync_is_aborted_at_startup() {
+    let fx = fx();
+    let run = fx.launch();
+    write_commit(&fx.rt, LEAD, "README.md", "# ours\n");
+    write_commit(&fx.rt, LEAD, SPEC, "# Fix X\n");
+    ok(&fx.rt, LEAD, "request_spec_approval", json!({"summary": "s"}));
+    fx.main_moves("README.md", "# theirs\n");
+    let wt = lead_wt(&fx.rt);
+    let head = rev(&wt, "HEAD");
+    g(&fx.repo, &["fetch", "-q", "origin"]);
+    let r = orch_git::commit::rebase_worktree(&wt, "origin/main", None).unwrap();
+    assert!(matches!(r, orch_git::commit::RebaseOutcome::Conflict { .. }), "{r:?}");
+    let gate = fx.rt.store.read(|s| s.inbox.iter().find(|i| i.pending() && i.kind == "gate").cloned().unwrap());
+    let word = orch_store::tag(&InboxDecision::Approve);
+    fx.rt
+        .store
+        .write(|s| s.close_inbox(gate.id, InboxStatus::Decided, Some(word), "user").map(|_| ()))
+        .unwrap()
+        .unwrap();
+    // Its sync thread still running: left alone.
+    fx.rt.base_syncing.lock().unwrap().insert(run.id.clone());
+    fx.rt.finish_approved_spec_gates();
+    assert_eq!(state(&fx.rt, &run), RunState::SpecGate);
+    fx.rt.base_syncing.lock().unwrap().clear();
+    fx.rt.finish_approved_spec_gates();
+    assert!(!orch_git::commit::rebase_in_progress(&wt));
+    assert_eq!(rev(&wt, "HEAD"), head, "the branch is back where it was");
+    assert_eq!(state(&fx.rt, &run), RunState::Planning);
+    assert!(fx.approval_text().contains("the core restarted before it ran"));
+}

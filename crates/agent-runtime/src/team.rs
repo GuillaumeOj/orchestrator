@@ -2357,6 +2357,8 @@ impl Runtime {
                 .is_ok_and(|cx| cx.feature.pr_link.is_none() && orch_git::worktree::has_origin(&cx.project.path));
             match self.me.upgrade().filter(|_| syncs) {
                 Some(me) => {
+                    // Marked before the thread: the startup reconcile leaves it to the thread.
+                    self.base_syncing.lock().unwrap_or_else(|e| e.into_inner()).insert(run_id.to_string());
                     let (run, agent) = (run_id.to_string(), agent.map(str::to_string));
                     std::thread::spawn(move || me.spec_approved(&run, agent.as_deref(), SpecSync::Run));
                 }
