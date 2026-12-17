@@ -181,11 +181,17 @@ describe('timeline', () => {
       'launched dev-team v3 on f from main @ab12cd3 · could not fetch origin/main, used the local main',
     );
   });
+  it('run.launched fetch error on a reused branch makes no claim about the start', () => {
+    expect(t('run.launched', { team: 'dev-team', version: 3, feature: 'f', fetch_error: 'x', base: 'develop' })).toBe(
+      'launched dev-team v3 on f · could not fetch origin/develop',
+    );
+  });
   it('git.base_sync_failed', () => {
     const f = (x) => t('git.base_sync_failed', { base: 'main', onto: 'origin/main', ...x });
     expect(f({ reason: 'conflict', files: ['a', 'b'] })).toBe(
       'could not bring main in before the tasks: conflicts in a, b; the lead rebases',
     );
+    expect(f({ reason: 'conflict' })).toBe('could not bring main in before the tasks: conflicts; the lead rebases');
     expect(f({ reason: 'fetch', error: 'git fetch: timed out' })).toBe(
       'could not fetch origin/main before the tasks: git fetch: timed out',
     );

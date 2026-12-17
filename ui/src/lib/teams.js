@@ -143,9 +143,14 @@ function runLaunchedText(d) {
     t += ` from ${d.start_point}${d.start_sha ? ` @${String(d.start_sha).slice(0, 7)}` : ''}`;
   }
   if (d.fetch_error) {
-    const remote = d.start_point?.startsWith('origin/');
-    const base = remote ? d.start_point.slice('origin/'.length) : (d.start_point ?? d.base ?? 'main');
-    t += ` · could not fetch origin/${base}, used ${remote ? 'the last fetched copy' : `the local ${base}`}`;
+    if (!d.start_point) {
+      // A reused integration branch: nothing says what the launch fell back to.
+      t += ` · could not fetch origin${d.base ? `/${d.base}` : ''}`;
+    } else {
+      const remote = d.start_point.startsWith('origin/');
+      const base = remote ? d.start_point.slice('origin/'.length) : d.start_point;
+      t += ` · could not fetch origin/${base}, used ${remote ? 'the last fetched copy' : `the local ${base}`}`;
+    }
   }
   return t;
 }
@@ -157,7 +162,7 @@ function baseSyncFailedText(d) {
   const skipped = `did not bring ${base} in before the tasks`;
   switch (d.reason) {
     case 'conflict':
-      return `could not bring ${base} in before the tasks: conflicts in ${(d.files ?? []).join(', ')}; the lead rebases`;
+      return `could not bring ${base} in before the tasks: ${d.files?.length ? `conflicts in ${d.files.join(', ')}` : 'conflicts'}; the lead rebases`;
     case 'fetch':
       return `could not fetch ${onto} before the tasks${d.error ? `: ${d.error}` : ''}`;
     case 'dirty':
