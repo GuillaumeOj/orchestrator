@@ -1,10 +1,11 @@
 <script>
   // A fenced code block in a Markdown doc (specs-rendering §3.3): syntax
   // colors from lib/highlight.js runs (elements, never HTML), the language
-  // label and a Copy button that copies the raw text.
+  // label and an icon-only copy button that copies the raw text.
   import { toast } from '../lib/app.svelte.js';
   import { errText } from '../lib/ipc.js';
   import { highlighter, loadHighlight } from '../lib/markdown.js';
+  import { tooltip } from '../lib/tooltip.js';
 
   let { code = '', lang = null } = $props();
   // Plain text until lib/highlight.js has loaded (once, on the first block with a language).
@@ -31,7 +32,7 @@
 <div class="code">
   <div class="bar">
     {#if lang}<span class="lang">{lang}</span>{/if}
-    <button class="copy" onclick={copy}>Copy</button>
+    <button type="button" class="icon-btn copy" aria-label="Copy code" use:tooltip={'Copy code'} onclick={copy}>{'\u{F018F}'}</button>
   </div>
   <!-- One line: whitespace inside <pre> is part of the code. -->
   <pre><code>{#if runs}{#each runs as r, i (i)}{#if r.t}<span class="hl-{r.t}">{r.v}</span>{:else}{r.v}{/if}{/each}{:else}{code}{/if}</code></pre>
@@ -44,21 +45,20 @@
   .bar {
     position: absolute;
     top: var(--space-xxs);
-    right: var(--space-xs);
+    right: var(--space-xxs);
     display: flex;
     align-items: center;
     gap: var(--space-xs);
     font: var(--text-caption);
     color: var(--color-text-muted);
   }
+  /* The size, glyph font and hover/active states come from the global .icon-btn; only the resting
+     background differs (the pre's, so code running under the corner doesn't show through). */
   .copy {
     opacity: 0;
-    padding: 0 var(--space-xs);
-    color: var(--color-text-secondary);
-    background: var(--color-surface-raised);
-    border: var(--border-width-default) solid var(--color-border-subtle);
-    border-radius: var(--radius-sm);
-    cursor: pointer;
+  }
+  .copy:where(:not(:hover, :active)) {
+    background: var(--color-surface-chrome);
   }
   .code:hover .copy,
   .copy:focus-visible {

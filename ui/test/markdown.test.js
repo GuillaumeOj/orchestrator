@@ -305,16 +305,31 @@ describe('Markdown renderer', () => {
     const writeText = vi.fn(() => Promise.resolve());
     Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
     const src = 'fn main() {\n    println!("hi");\n}';
-    const { container, getByText } = render(Markdown, { text: `\`\`\`rust\n${src}\n\`\`\`` });
+    const { container, getByText, getByRole } = render(Markdown, { text: `\`\`\`rust\n${src}\n\`\`\`` });
     expect(container.querySelector('pre code').textContent).toBe(src);
     // lib/highlight.js loads on the first block with a language.
     await vi.waitFor(() => expect(container.querySelector('.hl-keyword')?.textContent).toBe('fn'));
     expect(container.querySelector('pre code').textContent).toBe(src);
     expect(container.querySelector('.hl-string').textContent).toBe('"hi"');
     expect(getByText('rust')).toBeTruthy();
-    await fireEvent.click(getByText('Copy'));
+    const btn = getByRole('button', { name: 'Copy code' });
+    expect(btn.getAttribute('type')).toBe('button');
+    expect(btn.classList.contains('icon-btn')).toBe(true);
+    expect(btn.textContent).toBe('\u{F018F}');
+    expect(btn.textContent).not.toMatch(/copy/i);
+    await fireEvent.click(btn);
     expect(writeText).toHaveBeenCalledWith(src);
     await vi.waitFor(() => expect(toast).toHaveBeenCalledWith('Copied'));
+  });
+
+  it('toasts an error when the clipboard write fails', async () => {
+    const writeText = vi.fn(() => Promise.reject(new Error('denied')));
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    const { container } = render(Markdown, { text: '```\nx\n```' });
+    await fireEvent.click(container.querySelector('button.copy'));
+    await vi.waitFor(() =>
+      expect(toast).toHaveBeenCalledWith(expect.stringMatching(/^Could not copy: /), { kind: 'error' }),
+    );
   });
 
   it('renders unknown languages as plain code', async () => {
