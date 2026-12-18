@@ -653,7 +653,7 @@ impl Runtime {
                 let feature = self.db.feature(&run.feature_id).ok().flatten();
                 let found = feature.as_ref().and_then(|f| {
                     let wt = f.integration_worktree.clone()?;
-                    self.gh_pr_lookup(&wt, &f.integration_branch()).ok().filter(|l| l.state == "OPEN")
+                    self.gh_pr_lookup(&wt, &f.integration_branch()).ok().filter(gh::PrLookup::is_open)
                 });
                 match found {
                     Some(l) => (l.number, if l.url.is_empty() { u.to_string() } else { l.url }),

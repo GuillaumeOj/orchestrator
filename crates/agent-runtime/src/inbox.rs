@@ -1313,7 +1313,8 @@ impl Runtime {
             }
             .and_then(|_| match self.gh_create_pr(&wt, &base, &branch, &title, &body, draft) {
                 Ok(url) => Ok(url),
-                // "A pull request for branch X into Y already exists": follow that one.
+                // Usually "a pull request for branch X into Y already exists" (or `gh` died after GitHub
+                // created it): follow the open PR the branch has.
                 Err(e) => match self.gh_pr_lookup(&wt, &branch).ok().filter(|l| l.is_open_for(&branch, &base)) {
                     Some(l) => {
                         adopted = Some(l.number);
@@ -1342,7 +1343,7 @@ impl Runtime {
             "pr",
             Some(&branch),
             decision,
-            json!({"item": item, "result": r.as_ref().map_err(|e| e.to_string())}),
+            json!({"item": item, "result": r.as_ref().map_err(|e| e.to_string()), "adopted_pr": adopted}),
         );
         self.event(agent.as_deref().unwrap_or("-"), "pr", json!({"item": item, "ok": r.is_ok()}));
         match &r {

@@ -287,9 +287,14 @@ pub struct PrLookup {
 }
 
 impl PrLookup {
+    /// Still open (a draft is open too).
+    pub fn is_open(&self) -> bool {
+        self.state.eq_ignore_ascii_case("OPEN")
+    }
+
     /// Open, from branch `head` into `base`: the PR a gate may follow.
     pub fn is_open_for(&self, head: &str, base: &str) -> bool {
-        self.state.eq_ignore_ascii_case("OPEN") && self.head_ref == head && self.base_ref == base
+        self.is_open() && self.head_ref == head && self.base_ref == base
     }
 }
 

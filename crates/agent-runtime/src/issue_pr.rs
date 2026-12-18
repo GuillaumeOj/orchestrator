@@ -272,7 +272,7 @@ impl Runtime {
             None => self
                 .gh_pr_lookup(&PathBuf::from(s(p, "worktree")), &branch)
                 .ok()
-                .filter(|l| l.state == "OPEN")
+                .filter(gh::PrLookup::is_open)
                 .map(|l| (l.number, if l.url.is_empty() { u.to_string() } else { l.url })),
         };
         let Some((number, url)) = found else {
