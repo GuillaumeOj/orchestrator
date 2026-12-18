@@ -275,20 +275,50 @@ pub fn pr_head(dir: &Path, number: u64) -> Result<PrHead> {
     parse_pr_head(&gh(dir, &args.iter().map(String::as_str).collect::<Vec<_>>())?)
 }
 
+/// A branch's PR as `gh pr view <branch>` names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrLookup {
+    pub number: u64,
+    pub url: String,
+    /// GitHub's state, upper case: `OPEN`, `CLOSED` or `MERGED`.
+    pub state: String,
+    pub base_ref: String,
+    pub head_ref: String,
+}
+
+impl PrLookup {
+    /// Still open (a draft is open too).
+    pub fn is_open(&self) -> bool {
+        self.state.eq_ignore_ascii_case("OPEN")
+    }
+
+    /// Open, from branch `head` into `base`: the PR a gate may follow.
+    pub fn is_open_for(&self, head: &str, base: &str) -> bool {
+        self.is_open() && self.head_ref == head && self.base_ref == base
+    }
+}
+
 /// The `gh` arguments of [`pr_lookup`].
 pub fn pr_lookup_args(branch: &str) -> Vec<String> {
-    ["pr", "view", branch, "--json", "number,url"].map(str::to_string).to_vec()
+    ["pr", "view", branch, "--json", "number,url,state,baseRefName,headRefName"].map(str::to_string).to_vec()
 }
 
-/// `(number, url)` from `gh pr view <branch> --json number,url`.
-pub fn parse_pr_lookup(json: &str) -> Result<(u64, String)> {
+/// The PR of `gh pr view <branch> --json number,url,state,baseRefName,headRefName`.
+pub fn parse_pr_lookup(json: &str) -> Result<PrLookup> {
     let p: Value = serde_json::from_str(json).context("gh pr view: not JSON")?;
-    let n = p.get("number").and_then(Value::as_u64).context("gh pr view: no PR number")?;
-    Ok((n, p.get("url").and_then(Value::as_str).unwrap_or("").to_string()))
+    let number = p.get("number").and_then(Value::as_u64).context("gh pr view: no PR number")?;
+    let s = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    Ok(PrLookup {
+        number,
+        url: s("url"),
+        state: s("state").to_ascii_uppercase(),
+        base_ref: s("baseRefName"),
+        head_ref: s("headRefName"),
+    })
 }
 
-/// The open PR of `branch` (its number and URL), from a checkout of its repo.
-pub fn pr_lookup(dir: &Path, branch: &str) -> Result<(u64, String)> {
+/// The PR of `branch`, from a checkout of its repo.
+pub fn pr_lookup(dir: &Path, branch: &str) -> Result<PrLookup> {
     if branch.starts_with('-') {
         bail!("invalid branch {branch:?}");
     }
@@ -507,6 +537,23 @@ pub fn create_pr(worktree: &Path, base: &str, head: &str, title: &str, body: &st
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_pr_lookup_has_its_state_and_branches() {
+        let l = super::parse_pr_lookup(
+            r#"{"number":7,"url":"https://github.com/o/r/pull/7","state":"OPEN","baseRefName":"main","headRefName":"b"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (l.number, l.url.as_str(), l.state.as_str(), l.base_ref.as_str()),
+            (7, "https://github.com/o/r/pull/7", "OPEN", "main")
+        );
+        assert!(l.is_open_for("b", "main") && !l.is_open_for("b", "dev") && !l.is_open_for("c", "main"));
+        let closed =
+            super::parse_pr_lookup(r#"{"number":7,"state":"CLOSED","baseRefName":"main","headRefName":"b"}"#).unwrap();
+        assert!(!closed.is_open_for("b", "main"));
+        assert!(super::pr_lookup_args("b").join(" ").ends_with("number,url,state,baseRefName,headRefName"));
+    }
+
     use super::*;
 
     #[test]

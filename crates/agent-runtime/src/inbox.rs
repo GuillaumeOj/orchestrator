@@ -1301,6 +1301,8 @@ impl Runtime {
             Some(_) => (s("title"), s("body")),
             None => self.pr_write_back(agent.as_deref(), &branch, &s("title"), &s("body")),
         };
+        // The PR already open on the branch, adopted when `gh pr create` failed after the push.
+        let mut adopted: Option<u64> = None;
         let r = match &self.cfg.open_pr {
             Some(f) => (f.0)(&wt, &base, &branch, &title, &body, draft),
             None => match (&issue, p.get("lease_sha").and_then(Value::as_str)) {
@@ -1309,11 +1311,31 @@ impl Runtime {
                 (Some(_), None) => orch_git::gh::push_rev(&wt, "origin", &s("head"), &branch),
                 (None, _) => orch_git::gh::push(&wt, "origin", &branch),
             }
-            .and_then(|_| self.gh_create_pr(&wt, &base, &branch, &title, &body, draft)),
+            .and_then(|_| match self.gh_create_pr(&wt, &base, &branch, &title, &body, draft) {
+                Ok(url) => Ok(url),
+                // Usually "a pull request for branch X into Y already exists" (or `gh` died after GitHub
+                // created it): follow the open PR the branch has.
+                Err(e) => match self.gh_pr_lookup(&wt, &branch).ok().filter(|l| l.is_open_for(&branch, &base)) {
+                    Some(l) => {
+                        adopted = Some(l.number);
+                        Ok(l.url)
+                    }
+                    None => Err(e),
+                },
+            }),
         };
-        let (decision, msg) = match &r {
-            Ok(url) => ("ok", format!("ORCH: the user approved; the orchestrator pushed {branch} and opened {url}")),
-            Err(e) => ("failed", format!("ORCH: the user approved, but pushing or opening the PR failed: {e:#}")),
+        let (decision, msg) = match (&r, adopted) {
+            (Ok(url), Some(n)) => (
+                "ok",
+                format!(
+                    "ORCH: the user approved and the orchestrator pushed {branch}; the branch already had PR #{n} \
+                     open ({url}), and the orchestrator now follows it."
+                ),
+            ),
+            (Ok(url), None) => {
+                ("ok", format!("ORCH: the user approved; the orchestrator pushed {branch} and opened {url}"))
+            }
+            (Err(e), _) => ("failed", format!("ORCH: the user approved, but pushing or opening the PR failed: {e:#}")),
         };
         let _ = self.db.audit(
             "core",
@@ -1321,7 +1343,7 @@ impl Runtime {
             "pr",
             Some(&branch),
             decision,
-            json!({"item": item, "result": r.as_ref().map_err(|e| e.to_string())}),
+            json!({"item": item, "result": r.as_ref().map_err(|e| e.to_string()), "adopted_pr": adopted}),
         );
         self.event(agent.as_deref().unwrap_or("-"), "pr", json!({"item": item, "ok": r.is_ok()}));
         match &r {

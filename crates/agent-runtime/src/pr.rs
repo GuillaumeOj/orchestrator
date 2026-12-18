@@ -136,8 +136,8 @@ impl Runtime {
         }
     }
 
-    /// `gh pr view <branch>`: the number and URL of its PR.
-    pub(crate) fn gh_pr_lookup(&self, dir: &Path, branch: &str) -> Result<(u64, String)> {
+    /// `gh pr view <branch>`: its PR.
+    pub(crate) fn gh_pr_lookup(&self, dir: &Path, branch: &str) -> Result<gh::PrLookup> {
         match self.gh_override() {
             Some(g) => gh::parse_pr_lookup(&g.run(&gh::pr_lookup_args(branch))?),
             None => gh::pr_lookup(dir, branch),
@@ -653,10 +653,10 @@ impl Runtime {
                 let feature = self.db.feature(&run.feature_id).ok().flatten();
                 let found = feature.as_ref().and_then(|f| {
                     let wt = f.integration_worktree.clone()?;
-                    self.gh_pr_lookup(&wt, &f.integration_branch()).ok()
+                    self.gh_pr_lookup(&wt, &f.integration_branch()).ok().filter(gh::PrLookup::is_open)
                 });
                 match found {
-                    Some((n, url)) => (n, if url.is_empty() { u.to_string() } else { url }),
+                    Some(l) => (l.number, if l.url.is_empty() { u.to_string() } else { l.url }),
                     None => {
                         let _ = self.advance_run(&run.id, RunState::Integrating, "pull request number unknown");
                         let _ = self.deliver_user(
@@ -913,6 +913,9 @@ mod tests {
         no_url: bool,
         /// `gh pr view <branch>` finds no PR.
         no_lookup: bool,
+        /// A PR (number, base) the branch already has: `gh pr create` fails
+        /// with "already exists" and the lookup finds it, in `state`.
+        existing: Option<(u64, &'static str)>,
     }
 
     struct FakeGh(Arc<Mutex<Hub>>);
@@ -922,6 +925,12 @@ mod tests {
             let mut h = self.0.lock().unwrap();
             match (args[0].as_str(), args[1].as_str()) {
                 ("pr", "create") => {
+                    if let Some((n, _)) = h.existing {
+                        bail!(
+                            "gh pr create: a pull request for branch \"orch/fx/integration\" into branch \"main\" \
+                             already exists:\nhttps://github.com/o/r/pull/{n}"
+                        );
+                    }
                     h.created += 1;
                     if h.no_url {
                         return Ok("Creating pull request…\n".into());
@@ -932,8 +941,10 @@ mod tests {
                     if h.no_lookup {
                         bail!("no pull requests found for branch {:?}", args[2]);
                     }
-                    let n = 11 + h.created;
-                    Ok(json!({"number": n, "url": format!("https://github.com/o/r/pull/{n}")}).to_string())
+                    let (n, base) = h.existing.unwrap_or((11 + h.created, "main"));
+                    Ok(json!({"number": n, "url": format!("https://github.com/o/r/pull/{n}"), "state": h.state,
+                              "baseRefName": base, "headRefName": "orch/fx/integration"})
+                    .to_string())
                 }
                 ("pr", "view") => {
                     h.views += 1;
@@ -1064,6 +1075,7 @@ mod tests {
             views: 0,
             no_url: false,
             no_lookup: false,
+            existing: None,
         }));
         let mut cfg = test_cfg(d.path(), false);
         let h = hub.clone();
@@ -1554,6 +1566,51 @@ mod tests {
         assert_eq!(told(rt2, "its number could not be read"), 1);
         assert_eq!(run(&fx).pr_number, None);
         let _ = rt;
+    }
+
+    /// `request_pr` approved on a branch that already has `existing` on GitHub.
+    fn approve_with_existing(fx: &Fx, state: &str, existing: (u64, &'static str)) {
+        {
+            let mut h = fx.hub.lock().unwrap();
+            h.state = state.into();
+            h.existing = Some(existing);
+        }
+        ok(&fx.rt, LEAD, "request_pr", json!({"title": "Fix X"}));
+        fx.rt.decide(pending_gate(&fx.rt).unwrap().id, InboxDecision::Approve, None, None).unwrap();
+    }
+
+    #[test]
+    fn an_open_pr_of_the_branch_is_adopted_when_gh_pr_create_fails() {
+        let fx = integrating();
+        approve_with_existing(&fx, "OPEN", (7, "main"));
+        wait("the PR followed", || run(&fx).status == RunState::PrOpen && run(&fx).pr.is_some());
+        let r = run(&fx);
+        assert_eq!((r.pr_number, r.pr_url.as_deref()), (Some(7), Some("https://github.com/o/r/pull/7")));
+        assert_eq!(told(&fx.rt, "the branch already had PR #7 open (https://github.com/o/r/pull/7)"), 1);
+        assert_eq!(told(&fx.rt, "opened https://"), 0);
+        assert_eq!(events(&fx, "run.pr_opened").len(), 1);
+    }
+
+    #[test]
+    fn a_closed_merged_or_foreign_pr_is_not_adopted() {
+        for (state, existing) in [("CLOSED", (7, "main")), ("MERGED", (7, "main")), ("OPEN", (7, "develop"))] {
+            let fx = integrating();
+            approve_with_existing(&fx, state, existing);
+            wait("the run back to integrating", || run(&fx).status == RunState::Integrating);
+            assert_eq!(run(&fx).pr_number, None, "{state} {existing:?}");
+            assert_eq!(told(&fx.rt, "pushing or opening the PR failed"), 1, "{state} {existing:?}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_adopted_when_the_push_failed() {
+        let fx = integrating();
+        let wt = fx.rt.store.read(|s| s.agents[LEAD].worktree.clone());
+        g(&wt, &["remote", "set-url", "origin", "/nonexistent/origin.git"]);
+        approve_with_existing(&fx, "OPEN", (7, "main"));
+        wait("the run back to integrating", || run(&fx).status == RunState::Integrating);
+        assert_eq!(run(&fx).pr_number, None);
+        assert_eq!(told(&fx.rt, "pushing or opening the PR failed"), 1);
     }
 
     fn st(ci: &str, pos: &str, base_sha: &str, head: &str) -> PrStatus {
