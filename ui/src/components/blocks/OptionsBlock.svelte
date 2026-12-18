@@ -44,6 +44,8 @@
     margin: 0;
     padding: 0;
     border: none;
+    /* A fieldset defaults to min-width: min-content; let it shrink so code scrolls in its <pre>. */
+    min-width: 0;
     display: flex;
     flex-direction: column;
     gap: var(--space-xs);
@@ -59,6 +61,10 @@
     align-items: baseline;
     gap: var(--space-sm);
     cursor: pointer;
+  }
+  .opt > span:last-child {
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
   .sr {
     position: absolute;
