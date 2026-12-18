@@ -263,7 +263,7 @@
     color: var(--color-text-primary);
     background: var(--color-surface-raised);
     border-radius: var(--radius-sm);
-    overflow-wrap: normal;
+    overflow-wrap: anywhere;
   }
   .raw {
     font: var(--text-mono-sm);
