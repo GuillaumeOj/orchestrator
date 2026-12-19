@@ -32,17 +32,17 @@
     "micromark-extension-gfm": "3.0.0"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.10",
+    "@biomejs/biome": "2.6.11",
     "@sveltejs/vite-plugin-svelte": "7.3.3",
     "@tauri-apps/cli": "2.12.6",
     "@testing-library/svelte": "5.4.2",
-    "@types/node": "26.6.11",
+    "@types/node": "26.6.12",
     "@typescript/native": "npm:typescript@7.0.2",
-    "jsdom": "31.0.1",
-    "svelte": "5.60.2",
-    "svelte-check": "4.7.9",
+    "jsdom": "31.3.0",
+    "svelte": "5.61.1",
+    "svelte-check": "4.8.1",
     "typescript": "6.0.3",
-    "vite": "8.4.1",
+    "vite": "8.4.4",
     "vitest": "5.1.2"
   }
 }
