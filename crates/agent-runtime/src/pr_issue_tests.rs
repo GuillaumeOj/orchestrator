@@ -32,6 +32,8 @@ struct Pr {
 struct Hub {
     origin: PathBuf,
     prs: Vec<Pr>,
+    /// `gh pr create` fails: the branch already has its PR (in `prs`).
+    create_exists: bool,
 }
 
 struct FakeGh(Arc<Mutex<Hub>>);
@@ -44,11 +46,20 @@ impl orch_tasks::github::Gh for FakeGh {
     fn run(&self, args: &[String]) -> Result<String> {
         let mut h = self.0.lock().unwrap();
         match (args[0].as_str(), args[1].as_str()) {
+            ("pr", "create") if h.create_exists => {
+                bail!("a pull request for branch \"{}\" into branch \"main\" already exists", arg(args, "--head"))
+            }
             ("pr", "create") => {
                 let number = 12 + h.prs.len() as u64;
                 let (head, body) = (arg(args, "--head").to_string(), arg(args, "--body").to_string());
                 h.prs.push(Pr { number, head, body, state: "OPEN" });
                 Ok(format!("Creating…\nhttps://github.com/o/r/pull/{number}\n"))
+            }
+            ("pr", "view") if args[2].parse::<u64>().is_err() => {
+                let Some(p) = h.prs.iter().find(|p| p.head == args[2]) else { bail!("no PR for {}", args[2]) };
+                Ok(json!({"number": p.number, "url": format!("https://github.com/o/r/pull/{}", p.number),
+                          "state": p.state, "baseRefName": "main", "headRefName": p.head})
+                .to_string())
             }
             ("pr", "view") => {
                 let n: u64 = args[2].parse()?;
@@ -162,7 +173,7 @@ fn integrating_with(issues: &[&str], mode: PrMode) -> Fx {
     g(&repo, &["fetch", "-q", "origin"]);
     let other = rd.path().join("other");
     g(rd.path(), &["clone", "-q", origin.to_str().unwrap(), other.to_str().unwrap()]);
-    let hub = Arc::new(Mutex::new(Hub { origin, prs: vec![] }));
+    let hub = Arc::new(Mutex::new(Hub { origin, prs: vec![], create_exists: false }));
     let mut cfg = test_cfg(d.path(), false);
     let h = hub.clone();
     cfg.gh = Some(GhFactory(Arc::new(move || Box::new(FakeGh(h.clone())))));
@@ -259,6 +270,25 @@ fn open_both(fx: &Fx) {
         let r = run(fx);
         r.prs.len() == 2 && r.prs.iter().all(|p| p.pr.is_some())
     });
+}
+
+#[test]
+fn an_issue_gate_adopts_the_open_pr_its_branch_already_has() {
+    let fx = integrating();
+    let rt = &fx.rt;
+    task(rt, "back", "#1", "api.rs", "fn api() {}\n");
+    {
+        let mut h = fx.hub.lock().unwrap();
+        h.create_exists = true;
+        h.prs.push(Pr { number: 40, head: "orch/fx/issue/1".into(), body: String::new(), state: "OPEN" });
+    }
+    ok(rt, LEAD, "request_pr", json!({"issue": "#1", "title": "One", "body": "First."}));
+    approve(rt, "#1");
+    wait("PR 40 followed", || run(&fx).prs.iter().any(|p| p.issue == "#1"));
+    let p = pr_of(&fx, "#1");
+    assert_eq!((p.number, p.url.as_str()), (40, "https://github.com/o/r/pull/40"));
+    assert_eq!(run(&fx).status, RunState::PrOpen);
+    wait("told", || told(rt, "the branch already had PR #40 open") == 1);
 }
 
 #[test]
