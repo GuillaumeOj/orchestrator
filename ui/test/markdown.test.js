@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { fireEvent, getQueriesForElement, render } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -330,6 +331,25 @@ describe('Markdown renderer', () => {
     await vi.waitFor(() =>
       expect(toast).toHaveBeenCalledWith(expect.stringMatching(/^Could not copy: /), { kind: 'error' }),
     );
+  });
+
+  it('does not clip the copy button with a global style', () => {
+    const style = document.createElement('style');
+    style.textContent = readFileSync('src/styles/app.css', 'utf8');
+    document.head.append(style);
+    try {
+      const { container } = render(Markdown, { text: '```sh\nls\n```' });
+      const corner = getComputedStyle(container.querySelector('button.copy').parentElement);
+      // The control: the sheet does apply here, so the assertions below can fail.
+      const track = document.body.appendChild(document.createElement('span'));
+      track.className = 'bar';
+      expect(getComputedStyle(track).height).toBe('4px');
+      track.remove();
+      expect(corner.height).not.toBe('4px');
+      expect(corner.overflow).not.toBe('hidden');
+    } finally {
+      style.remove();
+    }
   });
 
   it('renders unknown languages as plain code', async () => {
