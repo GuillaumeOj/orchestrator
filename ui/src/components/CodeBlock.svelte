@@ -63,6 +63,13 @@
     font: var(--text-caption);
     color: var(--color-text-muted);
   }
+  /* The corner takes its width from the code, and the fence's info string can be anything (a path). */
+  .lang {
+    max-width: 16ch;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
   /* The size, glyph font and hover/active states come from the global .icon-btn. Hidden at rest,
      but it keeps its space, so nothing moves on hover. */
   .copy {
