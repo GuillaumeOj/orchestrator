@@ -1079,7 +1079,11 @@ fn scheduled_reads_are_incremental_and_a_users_refresh_is_full() {
     };
     f.refresh();
     assert_eq!(f.refs(), ["#1", "#2"]);
-    assert!(tree_calls(&f).iter().all(|c| !c.iter().any(|a| a.starts_with("since=") && !a.contains("2026-0"))));
+    // A full read: every open issue, whatever its date; only the closed ones are asked for since a date (the window).
+    let since = |c: &[String]| c.iter().any(|a| a.starts_with("since="));
+    let open = |c: &[String]| c.iter().any(|a| a == "states[]=OPEN");
+    let full = tree_calls(&f);
+    assert!(full.iter().any(|c| open(c)) && full.iter().all(|c| open(c) != since(c)), "{full:?}");
     let before = tree_calls(&f).len();
     // A scheduled read: what changed since (one query, open and closed), merged into the cache.
     answer_tree(&f, vec![tree_issue(2, json!({"title": "Renamed"})), tree_issue(3, json!({}))], vec![]);
