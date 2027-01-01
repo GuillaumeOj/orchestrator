@@ -30,7 +30,7 @@
 </script>
 
 <div class="code">
-  <div class="bar">
+  <div class="corner">
     {#if lang}<span class="lang">{lang}</span>{/if}
     <button type="button" class="icon-btn copy" aria-label="Copy code" use:tooltip={'Copy code'} onclick={copy}>{'\u{F018F}'}</button>
   </div>
@@ -39,38 +39,38 @@
 </div>
 
 <style>
+  /* The corner sits beside the code, not over it: long lines scroll without running under it. */
   .code {
-    position: relative;
+    display: flex;
+    background: var(--color-surface-chrome);
+    border-radius: var(--radius-sm);
   }
-  .bar {
-    position: absolute;
-    top: var(--space-xxs);
-    right: var(--space-xxs);
+  pre {
+    flex: 1;
+    min-width: 0;
+    margin: 0;
+    padding: var(--space-sm) var(--space-md);
+    white-space: pre;
+    overflow-x: auto;
+  }
+  .corner {
+    flex: none;
+    align-self: flex-start;
     display: flex;
     align-items: center;
     gap: var(--space-xs);
+    margin: var(--space-xxs) var(--space-xxs) 0 0;
     font: var(--text-caption);
     color: var(--color-text-muted);
   }
-  /* The size, glyph font and hover/active states come from the global .icon-btn; only the resting
-     background differs (the pre's, so code running under the corner doesn't show through). */
+  /* The size, glyph font and hover/active states come from the global .icon-btn. Hidden at rest,
+     but it keeps its space, so nothing moves on hover. */
   .copy {
     opacity: 0;
-  }
-  .copy:where(:not(:hover, :active)) {
-    background: var(--color-surface-chrome);
   }
   .code:hover .copy,
   .copy:focus-visible {
     opacity: 1;
-  }
-  pre {
-    margin: 0;
-    padding: var(--space-sm) var(--space-md);
-    background: var(--color-surface-chrome);
-    border-radius: var(--radius-sm);
-    white-space: pre;
-    overflow-x: auto;
   }
   code {
     font: var(--text-mono-sm);
